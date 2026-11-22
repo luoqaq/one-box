@@ -1,8 +1,9 @@
 import AppKit
+import ClipboardHistory
 import ImageIO
 import ScreenCapture
 
-/// 已用于拖拽的文件保留给可能异步读取的接收方。
+/// 已复制或拖出的文件保留给可能异步读取的接收方。
 @MainActor
 final class ScreenshotShelf {
     private struct Item {
@@ -11,7 +12,7 @@ final class ScreenshotShelf {
     }
     private static let transferGracePeriod: TimeInterval = 24 * 60 * 60
     private var items: [Item] = []
-    private var draggedURLs: Set<URL> = []
+    private var exportedURLs: Set<URL> = []
     private var panel: NSPanel?
     private var screen: NSScreen?
     private var failure: (message: String, detail: String)?
@@ -96,7 +97,7 @@ final class ScreenshotShelf {
 
     private func makeFilesRow() -> NSView {
         let markDragged: ([URL]) -> Void = { [weak self] urls in
-            self?.markDragged(urls)
+            self?.markExported(urls)
         }
         let row = NSStackView()
         row.orientation = .horizontal
@@ -111,13 +112,25 @@ final class ScreenshotShelf {
         let all = ShelfDragView(urls: items.map(\.url), image: nil, title: "拖出全部  \(items.count)", willDrag: markDragged)
         all.widthAnchor.constraint(equalToConstant: 90).isActive = true
         all.heightAnchor.constraint(equalToConstant: 42).isActive = true
+
+        let copy = NSButton(title: "复制所有", target: self, action: #selector(copyAllItems(_:)))
+        copy.toolTip = "将所有暂存截图作为 PNG 文件复制"
+        copy.isBordered = false
+        copy.font = .systemFont(ofSize: 11, weight: .semibold)
+        copy.contentTintColor = .white
+        copy.wantsLayer = true
+        copy.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.12).cgColor
+        copy.layer?.cornerRadius = 6
+        copy.widthAnchor.constraint(equalToConstant: 68).isActive = true
+        copy.heightAnchor.constraint(equalToConstant: 42).isActive = true
+
         let scroll = NSScrollView()
         scroll.hasHorizontalScroller = true
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
         scroll.documentView = row
         row.frame = NSRect(x: 0, y: 0, width: CGFloat(items.count) * 54, height: 42)
-        let content = NSStackView(views: [scroll, all])
+        let content = NSStackView(views: [scroll, copy, all])
         content.orientation = .horizontal
         content.spacing = 6
         scroll.widthAnchor.constraint(equalToConstant: min(CGFloat(items.count) * 54, 216)).isActive = true
@@ -125,12 +138,44 @@ final class ScreenshotShelf {
         return content
     }
 
+    @objc private func copyAllItems(_ sender: NSButton) {
+        do {
+            try copyFiles(to: .general)
+            sender.title = "已复制"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak sender] in
+                sender?.title = "复制所有"
+            }
+        } catch {
+            reportFailure("复制失败，请检查暂存截图", detail: error.localizedDescription)
+            restore()
+        }
+    }
+
+    private func copyFiles(to pasteboard: NSPasteboard) throws {
+        let urls = items.map(\.url)
+        guard !urls.isEmpty else { return }
+        guard urls.allSatisfy({ FileManager.default.isReadableFile(atPath: $0.path) }) else {
+            throw CocoaError(.fileReadNoSuchFile)
+        }
+
+        let marker = NSPasteboard.PasteboardType(OneBoxPasteboardMarker.type)
+        let files = urls.map { url in
+            let item = NSPasteboardItem()
+            item.setString(url.absoluteString, forType: .fileURL)
+            item.setString("1", forType: marker)
+            return item
+        }
+        pasteboard.prepareForNewContents(with: .currentHostOnly)
+        guard pasteboard.writeObjects(files) else { throw CocoaError(.fileWriteUnknown) }
+        markExported(urls)
+    }
+
     @objc private func clearItems() {
         let fm = FileManager.default
-        for item in items where !draggedURLs.contains(item.url) {
+        for item in items where !exportedURLs.contains(item.url) {
             try? fm.removeItem(at: item.url)
         }
-        let transferred = draggedURLs
+        let transferred = exportedURLs
         if !transferred.isEmpty {
             updateLastTransferDate()
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.transferGracePeriod) {
@@ -139,7 +184,7 @@ final class ScreenshotShelf {
                 }
             }
         }
-        draggedURLs.removeAll()
+        exportedURLs.removeAll()
         items.removeAll()
         failure = nil
         panel?.orderOut(nil)
@@ -150,8 +195,8 @@ final class ScreenshotShelf {
         try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: session.path)
     }
 
-    private func markDragged(_ urls: [URL]) {
-        draggedURLs.formUnion(urls)
+    private func markExported(_ urls: [URL]) {
+        exportedURLs.formUnion(urls)
         updateLastTransferDate()
     }
 

@@ -1736,20 +1736,14 @@ final class AnnotateToolDock: NSStackView {
         ocrStatus = status
         addArrangedSubview(status)
 
-        let stage = NSButton(title: "暂存", target: target, action: #selector(SelectionOverlayController.confirmButtonTapped(_:)))
-        stage.image = NSImage(systemSymbolName: "plus.square", accessibilityDescription: "暂存")
-        stage.imagePosition = .imageLeading
-        stage.tag = ActionTag.stage.rawValue
-        stage.isBordered = false
-        stage.font = .systemFont(ofSize: 11, weight: .medium)
-        stage.contentTintColor = .white
-        stage.wantsLayer = true
-        stage.layer?.cornerRadius = 6
-        stage.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.10).cgColor
-        stage.heightAnchor.constraint(equalToConstant: 26).isActive = true
-        stage.widthAnchor.constraint(equalToConstant: 58).isActive = true
-        addArrangedSubview(stage)
-
+        addArrangedSubview(Self.makeConfirmButton(
+            symbol: "plus.square",
+            title: "暂存",
+            toolTip: "暂存",
+            tag: ActionTag.stage.rawValue,
+            primary: false,
+            target: target
+        ))
         addArrangedSubview(Self.makeConfirmButton(
             symbol: "xmark",
             toolTip: "取消 Esc",
@@ -1941,6 +1935,7 @@ final class AnnotateToolDock: NSStackView {
 
     private static func makeConfirmButton(
         symbol: String,
+        title: String? = nil,
         toolTip: String,
         tag: Int,
         primary: Bool,
@@ -1966,8 +1961,16 @@ final class AnnotateToolDock: NSStackView {
             ? brandYellow.cgColor
             : NSColor.white.withAlphaComponent(0.10).cgColor
         button.heightAnchor.constraint(equalToConstant: 26).isActive = true
-        button.widthAnchor.constraint(equalToConstant: primary ? 30 : 26).isActive = true
         button.setButtonType(.momentaryChange)
+        if let title {
+            button.title = title
+            button.font = .systemFont(ofSize: 11, weight: .medium)
+            button.imagePosition = .imageLeading
+            button.imageHugsTitle = true
+            button.widthAnchor.constraint(equalToConstant: ceil(button.intrinsicContentSize.width) + 14).isActive = true
+        } else {
+            button.widthAnchor.constraint(equalToConstant: primary ? 30 : 26).isActive = true
+        }
         return button
     }
 
