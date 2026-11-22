@@ -1625,8 +1625,14 @@ final class AnnotateToolDock: NSStackView {
         NSCursor.arrow.set()
     }
 
+    private static let buttonHeight: CGFloat = 26
     private static let brandYellow = NSColor(srgbRed: 250 / 255, green: 204 / 255, blue: 21 / 255, alpha: 1)
     private static let darkInk = NSColor(srgbRed: 24 / 255, green: 24 / 255, blue: 27 / 255, alpha: 1)
+
+    private final class DockButton: NSButton {
+        // AppKit 的符号对齐内缩因图标而异，工具栏按按钮可见外框布局。
+        override var alignmentRectInsets: NSEdgeInsets { NSEdgeInsets() }
+    }
 
     init(
         target: SelectionOverlayController,
@@ -1722,10 +1728,12 @@ final class AnnotateToolDock: NSStackView {
         ocr.action = #selector(SelectionOverlayController.ocrTapped(_:))
         ocrButton = ocr
         addArrangedSubview(ocr)
-        let copy = NSButton(title: "复制全部文字", target: target, action: #selector(SelectionOverlayController.copyAllOCRTapped(_:)))
+        let copy = DockButton(title: "复制全部文字", target: target, action: #selector(SelectionOverlayController.copyAllOCRTapped(_:)))
         copy.isBordered = false
         copy.font = .systemFont(ofSize: 11, weight: .medium)
         copy.contentTintColor = .white
+        copy.heightAnchor.constraint(equalToConstant: Self.buttonHeight).isActive = true
+        copy.widthAnchor.constraint(equalToConstant: ceil(copy.intrinsicContentSize.width) + 14).isActive = true
         copy.isHidden = true
         copyAllButton = copy
         addArrangedSubview(copy)
@@ -1815,7 +1823,7 @@ final class AnnotateToolDock: NSStackView {
         let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
         let image = NSImage(systemSymbolName: symbol, accessibilityDescription: toolTip)?
             .withSymbolConfiguration(config)
-        let button = NSButton(
+        let button = DockButton(
             image: image ?? NSImage(),
             target: target,
             action: #selector(SelectionOverlayController.toolButtonTapped(_:))
@@ -1829,8 +1837,8 @@ final class AnnotateToolDock: NSStackView {
         button.layer?.cornerRadius = 6
         button.layer?.masksToBounds = true
         button.layer?.backgroundColor = selected ? brandYellow.cgColor : NSColor.clear.cgColor
-        button.heightAnchor.constraint(equalToConstant: 26).isActive = true
-        button.widthAnchor.constraint(equalToConstant: 28).isActive = true
+        button.heightAnchor.constraint(equalToConstant: buttonHeight).isActive = true
+        button.widthAnchor.constraint(equalTo: button.heightAnchor).isActive = true
         return button
     }
 
@@ -1840,7 +1848,7 @@ final class AnnotateToolDock: NSStackView {
         selected: Bool,
         target: SelectionOverlayController
     ) -> NSButton {
-        let button = NSButton(
+        let button = DockButton(
             title: title,
             target: target,
             action: #selector(SelectionOverlayController.strokePresetTapped(_:))
@@ -1854,8 +1862,8 @@ final class AnnotateToolDock: NSStackView {
         button.layer?.cornerRadius = 6
         button.layer?.masksToBounds = true
         button.layer?.backgroundColor = selected ? brandYellow.cgColor : NSColor.clear.cgColor
-        button.heightAnchor.constraint(equalToConstant: 26).isActive = true
-        button.widthAnchor.constraint(greaterThanOrEqualToConstant: 24).isActive = true
+        button.heightAnchor.constraint(equalToConstant: buttonHeight).isActive = true
+        button.widthAnchor.constraint(greaterThanOrEqualToConstant: buttonHeight).isActive = true
         return button
     }
 
@@ -1869,7 +1877,7 @@ final class AnnotateToolDock: NSStackView {
         selected: Bool,
         target: SelectionOverlayController
     ) -> NSButton {
-        let button = NSButton(
+        let button = DockButton(
             title: "",
             target: target,
             action: #selector(SelectionOverlayController.colorSwatchTapped(_:))
@@ -1877,14 +1885,14 @@ final class AnnotateToolDock: NSStackView {
         button.tag = index
         button.isBordered = false
         button.wantsLayer = true
-        button.layer?.cornerRadius = 10
+        button.layer?.cornerRadius = buttonHeight / 2
         button.layer?.masksToBounds = true
         button.layer?.backgroundColor = NSColor.clear.cgColor
         button.layer?.borderWidth = selected ? 2.0 : 0
         button.layer?.borderColor = selected ? NSColor.white.cgColor : NSColor.clear.cgColor
         button.translatesAutoresizingMaskIntoConstraints = false
-        button.heightAnchor.constraint(equalToConstant: 20).isActive = true
-        button.widthAnchor.constraint(equalToConstant: 20).isActive = true
+        button.heightAnchor.constraint(equalToConstant: buttonHeight).isActive = true
+        button.widthAnchor.constraint(equalTo: button.heightAnchor).isActive = true
 
         let swatch = SwatchFillView()
         swatch.wantsLayer = true
@@ -1915,7 +1923,7 @@ final class AnnotateToolDock: NSStackView {
         let config = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .medium)
         let image = NSImage(systemSymbolName: symbol, accessibilityDescription: toolTip)?
             .withSymbolConfiguration(config)
-        let button = NSButton(
+        let button = DockButton(
             image: image ?? NSImage(),
             target: target,
             action: #selector(SelectionOverlayController.historyButtonTapped(_:))
@@ -1928,8 +1936,8 @@ final class AnnotateToolDock: NSStackView {
         button.wantsLayer = true
         button.layer?.cornerRadius = 6
         button.layer?.masksToBounds = true
-        button.heightAnchor.constraint(equalToConstant: 26).isActive = true
-        button.widthAnchor.constraint(equalToConstant: 26).isActive = true
+        button.heightAnchor.constraint(equalToConstant: buttonHeight).isActive = true
+        button.widthAnchor.constraint(equalTo: button.heightAnchor).isActive = true
         return button
     }
 
@@ -1941,10 +1949,10 @@ final class AnnotateToolDock: NSStackView {
         primary: Bool,
         target: SelectionOverlayController
     ) -> NSButton {
-        let config = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
+        let config = NSImage.SymbolConfiguration(pointSize: primary ? 14 : 11.5, weight: .semibold)
         let image = NSImage(systemSymbolName: symbol, accessibilityDescription: toolTip)?
             .withSymbolConfiguration(config)
-        let button = NSButton(
+        let button = DockButton(
             image: image ?? NSImage(),
             target: target,
             action: #selector(SelectionOverlayController.confirmButtonTapped(_:))
@@ -1960,7 +1968,7 @@ final class AnnotateToolDock: NSStackView {
         button.layer?.backgroundColor = primary
             ? brandYellow.cgColor
             : NSColor.white.withAlphaComponent(0.10).cgColor
-        button.heightAnchor.constraint(equalToConstant: 26).isActive = true
+        button.heightAnchor.constraint(equalToConstant: buttonHeight).isActive = true
         button.setButtonType(.momentaryChange)
         if let title {
             button.title = title
@@ -1969,7 +1977,7 @@ final class AnnotateToolDock: NSStackView {
             button.imageHugsTitle = true
             button.widthAnchor.constraint(equalToConstant: ceil(button.intrinsicContentSize.width) + 14).isActive = true
         } else {
-            button.widthAnchor.constraint(equalToConstant: primary ? 30 : 26).isActive = true
+            button.widthAnchor.constraint(equalTo: button.heightAnchor).isActive = true
         }
         return button
     }
