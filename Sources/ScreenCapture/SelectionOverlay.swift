@@ -7,6 +7,8 @@ import ClipboardHistory
 enum OverlayCompletion {
     case canceled
     case confirmed(CapturedImage)
+    case staged(CapturedImage)
+    case failed(String)
 }
 
 /// 全屏选区 + 贴图标注控制器（支持全屏定格后选区调整与标注双套操作并行）。
@@ -398,7 +400,7 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
         }
     }
 
-    private func confirmAndFinish() {
+    private func confirmAndFinish(stage: Bool = false) {
         guard let selection = selectionRect, let mode else { return }
         commitTextInput()
 
@@ -437,9 +439,9 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
                 pointSize: baseCaptured.pointSize,
                 pixelSize: CGSize(width: rendered.width, height: rendered.height)
             )
-            finish(.confirmed(result))
+            finish(stage ? .staged(result) : .confirmed(result))
         } catch {
-            finish(.confirmed(baseCaptured))
+            finish(.failed(error.localizedDescription))
         }
     }
 
@@ -537,6 +539,8 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
             confirmAndFinish()
         case .cancel:
             finish(.canceled)
+        case .stage:
+            confirmAndFinish(stage: true)
         }
     }
 
@@ -1601,6 +1605,7 @@ final class AnnotateToolDock: NSStackView {
     enum ActionTag: Int {
         case cancel = 1
         case confirm = 2
+        case stage = 3
     }
 
     private var toolButtons: [NSButton] = []
@@ -1730,6 +1735,20 @@ final class AnnotateToolDock: NSStackView {
         status.isHidden = true
         ocrStatus = status
         addArrangedSubview(status)
+
+        let stage = NSButton(title: "暂存", target: target, action: #selector(SelectionOverlayController.confirmButtonTapped(_:)))
+        stage.image = NSImage(systemSymbolName: "plus.square", accessibilityDescription: "暂存")
+        stage.imagePosition = .imageLeading
+        stage.tag = ActionTag.stage.rawValue
+        stage.isBordered = false
+        stage.font = .systemFont(ofSize: 11, weight: .medium)
+        stage.contentTintColor = .white
+        stage.wantsLayer = true
+        stage.layer?.cornerRadius = 6
+        stage.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.10).cgColor
+        stage.heightAnchor.constraint(equalToConstant: 26).isActive = true
+        stage.widthAnchor.constraint(equalToConstant: 58).isActive = true
+        addArrangedSubview(stage)
 
         addArrangedSubview(Self.makeConfirmButton(
             symbol: "xmark",

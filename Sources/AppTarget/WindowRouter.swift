@@ -20,12 +20,16 @@ final class WindowRouter {
     private var launcherPanel: NSPanel?
     private var clipboardWindow: NSWindow?
     private var screenshotsWindow: NSWindow?
+    private let screenshotShelf = ScreenshotShelf()
+    private var captureInProgress = false
 
     var onToggleToolEnabled: (String) -> Void = { _ in }
 
     init(model: AppModel) {
         self.model = model
     }
+
+    func screenshotToolDisabled() { screenshotShelf.clear() }
 
     func applyAppearance(_ appearance: NSAppearance?) {
         for window in [launcherPanel, clipboardWindow, screenshotsWindow].compactMap({ $0 }) {
@@ -262,7 +266,10 @@ final class WindowRouter {
 
     /// 从最近截图记录进入贴图标注。
     func annotateCaptureRecord(_ record: CaptureRecord) {
+        guard !captureInProgress else { return }
+        captureInProgress = true
         Task { @MainActor in
+            defer { captureInProgress = false }
             let url = await model.captureStore.fileURL(of: record)
             guard let data = try? Data(contentsOf: url),
                   let source = CGImageSourceCreateWithData(data as CFData, nil),
@@ -278,10 +285,10 @@ final class WindowRouter {
             )
             hideLauncher()
             screenshotsWindow?.orderOut(nil)
+            screenshotShelf.hide()
             let outcome = await model.captureService.requestAnnotate(captured: captured)
-            if case .selected(let result) = outcome {
-                handleConfirmedCapture(result)
-            }
+            handleCaptureOutcome(outcome)
+            if model.registry.isEnabled("screenshots") { screenshotShelf.restore() }
         }
     }
 
@@ -322,9 +329,17 @@ final class WindowRouter {
             model.showToast("截图工具未启用")
             return
         }
+        guard !captureInProgress else { return }
+        captureInProgress = true
         hideLauncher()
         screenshotsWindow?.orderOut(nil)
+        let excludedWindowIDs = screenshotShelf.windowIDs
+        screenshotShelf.hide()
         Task { @MainActor in
+            defer {
+                captureInProgress = false
+                if model.registry.isEnabled("screenshots") { screenshotShelf.restore() }
+            }
             do {
                 // 未授权时先触发系统原生授权弹窗（点「打开系统设置」可直达且 OneBox 已在列表中）。
                 // 用户拒绝或未完成授权时，落到配置页横幅引导；授权后需重启应用生效。
@@ -336,13 +351,8 @@ final class WindowRouter {
                     }
                     model.showToast("屏幕录制权限已开启，若仍无法截图请重启 OneBox")
                 }
-                let outcome = try await model.captureService.requestSelectionCapture()
-                switch outcome {
-                case .canceled:
-                    break
-                case let .selected(captured):
-                    handleConfirmedCapture(captured)
-                }
+                let outcome = try await model.captureService.requestSelectionCapture(excludingWindowIDs: excludedWindowIDs)
+                handleCaptureOutcome(outcome)
             } catch let error as ScreenCaptureError {
                 if case .notAuthorized = error {
                     model.showToast("需要屏幕录制权限：系统设置 > 隐私与安全性 > 屏幕录制")
@@ -353,6 +363,22 @@ final class WindowRouter {
             } catch {
                 model.showToast("截图失败：\(error.localizedDescription)")
             }
+        }
+    }
+
+    private func handleCaptureOutcome(_ outcome: SelectionOutcome) {
+        switch outcome {
+        case .canceled: break
+        case .selected(let captured): handleConfirmedCapture(captured)
+        case .staged(let captured):
+            guard model.registry.isEnabled("screenshots") else { return }
+            do {
+                try screenshotShelf.add(captured)
+                model.registry.registerUse("screenshots")
+            } catch {
+                model.showToast("暂存失败：\(error.localizedDescription)")
+            }
+        case .failed(let reason): model.showToast("截图处理失败：\(reason)")
         }
     }
 

@@ -44,11 +44,11 @@ public final class ScreenCaptureService {
     // MARK: - 选区捕获
 
     /// 全屏选区：先静默全屏定格，再进入选区调整与标注并行的遮罩；对号/回车确认，叉/Esc 取消。
-    public func requestSelectionCapture() async throws -> SelectionOutcome {
+    public func requestSelectionCapture(excludingWindowIDs: [CGWindowID] = []) async throws -> SelectionOutcome {
         guard authorizationStatus() else {
             throw ScreenCaptureError.notAuthorized
         }
-        let snapshots = try await captureFullScreenSnapshots()
+        let snapshots = try await captureFullScreenSnapshots(excludingWindowIDs: excludingWindowIDs)
         let completion = await SelectionOverlayController.run(snapshots: snapshots) { rect in
             try Self.cropSnapshots(snapshots, globalRect: rect)
         }
@@ -57,6 +57,10 @@ public final class ScreenCaptureService {
             return .canceled
         case .confirmed(let captured):
             return .selected(captured)
+        case .staged(let captured):
+            return .staged(captured)
+        case .failed(let reason):
+            return .failed(reason)
         }
     }
 
@@ -68,6 +72,10 @@ public final class ScreenCaptureService {
             return .canceled
         case .confirmed(let result):
             return .selected(result)
+        case .staged(let result):
+            return .staged(result)
+        case .failed(let reason):
+            return .failed(reason)
         }
     }
 
@@ -164,7 +172,7 @@ public final class ScreenCaptureService {
     // MARK: - 整屏定格与离线裁剪
 
     /// 在打开遮罩前抓取所有显示器整屏图像。
-    private func captureFullScreenSnapshots() async throws -> [ScreenSnapshot] {
+    private func captureFullScreenSnapshots(excludingWindowIDs: [CGWindowID]) async throws -> [ScreenSnapshot] {
         let screens = await MainActor.run { Self.currentScreens() }
         guard let primaryFrame = screens.first?.frame else {
             throw ScreenCaptureError.invalidSelection
@@ -173,9 +181,12 @@ public final class ScreenCaptureService {
         snapshots.reserveCapacity(screens.count)
         for screen in screens {
             let fullImage: CGImage
-            if let image = try? await captureFullScreenImage(screen: screen, excludingWindowIDs: []) {
+            if let image = try? await captureFullScreenImage(screen: screen, excludingWindowIDs: excludingWindowIDs) {
                 fullImage = image
             } else {
+                guard excludingWindowIDs.isEmpty else {
+                    throw ScreenCaptureError.captureFailed("带窗口排除的屏幕捕获失败")
+                }
                 fullImage = try await captureScreenKitRect(
                     screen: screen,
                     localRect: CGRect(origin: .zero, size: screen.frame.size),

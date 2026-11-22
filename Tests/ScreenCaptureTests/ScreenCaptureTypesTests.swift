@@ -87,8 +87,8 @@ struct ScreenCaptureTypesTests {
         switch outcome {
         case .canceled:
             break  // 预期命中
-        case .selected:
-            Issue.record("不应出现 selected")
+        case .selected, .staged, .failed:
+            Issue.record("不应出现截图结果")
         }
     }
 

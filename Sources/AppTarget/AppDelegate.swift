@@ -40,6 +40,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         router = WindowRouter(model: model)
         router.onToggleToolEnabled = { [weak self] id in
             self?.model.registry.toggleEnabled(id)
+            if id == "screenshots", self?.model.registry.isEnabled(id) == false {
+                self?.router.screenshotToolDisabled()
+            }
         }
 
         toolEngine = ToolEngine(model: model) { [weak self] event in

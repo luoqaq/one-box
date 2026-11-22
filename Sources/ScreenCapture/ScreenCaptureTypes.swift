@@ -27,6 +27,10 @@ public enum SelectionOutcome: Sendable {
     case canceled
     /// 确认后得到的最终图像（已含标注，若有）。
     case selected(CapturedImage)
+    /// 用户选择暂存已渲染图片。
+    case staged(CapturedImage)
+    /// 最终图像无法渲染，不能交付未标注原图。
+    case failed(String)
 }
 
 /// 截图相关错误。notAuthorized 附带系统设置恢复路径文案。
