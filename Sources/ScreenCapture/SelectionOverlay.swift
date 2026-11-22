@@ -1,5 +1,7 @@
 import AppKit
 import Annotation
+import VisionKit
+import ClipboardHistory
 
 /// 选区 / 贴图标注遮罩的内部结果。
 enum OverlayCompletion {
@@ -129,6 +131,11 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
     /// 按屏幕帧或单图延迟生成的像素缓冲，供实时马赛克预览。
     private var pixelSources: [PixelSource] = []
 
+    private var ocrTask: Task<Void, Never>?
+    private var ocrActive = false
+    private var ocrOverlays: [ImageAnalysisOverlayView] = []
+    private var ocrText = ""
+
     private var toolDock: AnnotateToolDock?
     private var textField: NSTextField?
     private var pendingTextOrigin: CGPoint?
@@ -249,6 +256,7 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
             NSEvent.removeMonitor(monitor)
             globalKeyMonitor = nil
         }
+        exitOCR()
         NSCursor.pop()
         dismissChrome()
         for window in windows {
@@ -271,6 +279,16 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
     // MARK: - 键盘
 
     private func handleKeyDown(_ event: NSEvent) -> NSEvent? {
+        if ocrActive {
+            if event.keyCode == 53 { exitOCR(); return nil }
+            if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "c" {
+                if let text = ocrOverlays.first(where: { $0.hasActiveTextSelection })?.selectedText, !text.isEmpty {
+                    copyOCRText(text)
+                }
+                return nil
+            }
+            return event
+        }
         switch event.keyCode {
         case 53: // Esc
             if textField != nil {
@@ -320,6 +338,7 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
     }
 
     private func undoAnnotation() {
+        if ocrActive { exitOCR() }
         guard textField == nil, let last = annotations.popLast() else { return }
         redoStack.append(last)
         refresh()
@@ -327,6 +346,7 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
     }
 
     private func redoAnnotation() {
+        if ocrActive { exitOCR() }
         guard textField == nil, let next = redoStack.popLast() else { return }
         annotations.append(next)
         refresh()
@@ -466,6 +486,7 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
     // MARK: - dock 动作
 
     @objc func toolButtonTapped(_ sender: NSButton) {
+        exitOCR()
         guard let tool = AnnotateTool(rawValue: sender.tag) else { return }
         commitTextInput()
         if isLiveMode, activeTool == tool {
@@ -519,9 +540,99 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
         }
     }
 
+    private func copyOCRText(_ text: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        pasteboard.setString("1", forType: NSPasteboard.PasteboardType(OneBoxPasteboardMarker.type))
+    }
+
+    private func exitOCR() {
+        ocrTask?.cancel()
+        ocrTask = nil
+        ocrActive = false
+        ocrText = ""
+        ocrOverlays.forEach { $0.removeFromSuperview() }
+        ocrOverlays.removeAll()
+        toolDock?.setOCR(active: false, status: nil, canCopy: false)
+        layoutChrome()
+    }
+
+    @objc func ocrTapped(_ sender: NSButton) {
+        if ocrActive { exitOCR(); return }
+        guard let selection = selectionRect, let mode else { return }
+        commitTextInput()
+        guard ImageAnalyzer.isSupported else {
+            toolDock?.setOCR(active: false, status: "此 Mac 不支持取字", canCopy: false)
+            layoutChrome()
+            return
+        }
+        // 不把打码后的像素交给识别器：像素化文字有时仍可被还原或识别。
+        guard !annotations.contains(where: { $0.kind == .mosaic && $0.globalRect.intersects(selection) }) else {
+            toolDock?.setOCR(active: false, status: "请先撤销选区内打码", canCopy: false)
+            layoutChrome()
+            return
+        }
+        let exportSelection: CGRect
+        let captured: CapturedImage
+        do {
+            switch mode {
+            case .live(_, let crop):
+                exportSelection = CGRect(x: selection.minX.rounded(.down), y: selection.minY.rounded(.down), width: selection.width.rounded(.down), height: selection.height.rounded(.down))
+                captured = try crop(exportSelection)
+            case .annotateOnly(let image):
+                exportSelection = selection
+                captured = image
+            }
+            let items = Self.toExportAnnotations(annotations, selection: exportSelection, imageSize: CGSize(width: captured.image.width, height: captured.image.height))
+            let image = try AnnotationRenderer.render(base: captured.image, annotations: items)
+            ocrActive = true
+            activeTool = nil
+            toolDock?.selectTool(tag: nil)
+            toolDock?.setOCR(active: true, status: "识别中…", canCopy: false)
+            layoutChrome()
+            ocrTask = Task { @MainActor [weak self] in
+                do {
+                    let analysis = try await ImageAnalyzer().analyze(image, orientation: .up, configuration: .init([.text]))
+                    guard let self, !Task.isCancelled, self.ocrActive else { return }
+                    self.ocrText = analysis.transcript
+                    guard !self.ocrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        self.toolDock?.setOCR(active: true, status: "没有识别到文字", canCopy: false)
+                        self.layoutChrome()
+                        return
+                    }
+                    for window in self.windows {
+                        guard let host = window.contentView, window.frame.intersects(exportSelection) else { continue }
+                        let overlay = ImageAnalysisOverlayView(frame: exportSelection.offsetBy(dx: -window.frame.minX, dy: -window.frame.minY))
+                        overlay.analysis = analysis
+                        overlay.preferredInteractionTypes = .textSelection
+                        overlay.selectableItemsHighlighted = true
+                        host.addSubview(overlay, positioned: .below, relativeTo: self.toolDock?.superview === host ? self.toolDock : nil)
+                        self.ocrOverlays.append(overlay)
+                    }
+                    self.toolDock?.setOCR(active: true, status: nil, canCopy: true)
+                    self.layoutChrome()
+                } catch {
+                    guard let self, !Task.isCancelled, self.ocrActive else { return }
+                    self.toolDock?.setOCR(active: true, status: "识别失败", canCopy: false)
+                    self.layoutChrome()
+                }
+            }
+        } catch {
+            toolDock?.setOCR(active: false, status: "准备图片失败", canCopy: false)
+            layoutChrome()
+        }
+    }
+
+    @objc func copyAllOCRTapped(_ sender: NSButton) {
+        guard ocrActive, !ocrText.isEmpty else { return }
+        copyOCRText(ocrText)
+    }
+
     // MARK: - 鼠标：选区与标注并行路由
 
     fileprivate func beginDrag(at globalPoint: CGPoint) {
+        if ocrActive { exitOCR() }
         if !isLiveMode {
             beginAnnotateDrag(at: globalPoint)
             return
@@ -1495,6 +1606,9 @@ final class AnnotateToolDock: NSStackView {
     private var toolButtons: [NSButton] = []
     private var colorButtons: [NSButton] = []
     private var strokeButtons: [NSButton] = []
+    private var ocrButton: NSButton?
+    private var copyAllButton: NSButton?
+    private var ocrStatus: NSTextField?
     private var undoButton: NSButton?
     private var redoButton: NSButton?
 
@@ -1599,6 +1713,23 @@ final class AnnotateToolDock: NSStackView {
         addArrangedSubview(redo)
 
         appendSeparator(after: redo)
+        let ocr = Self.makeToolButton(symbol: "text.viewfinder", toolTip: "取字", tag: 0, selected: false, target: target)
+        ocr.action = #selector(SelectionOverlayController.ocrTapped(_:))
+        ocrButton = ocr
+        addArrangedSubview(ocr)
+        let copy = NSButton(title: "复制全部文字", target: target, action: #selector(SelectionOverlayController.copyAllOCRTapped(_:)))
+        copy.isBordered = false
+        copy.font = .systemFont(ofSize: 11, weight: .medium)
+        copy.contentTintColor = .white
+        copy.isHidden = true
+        copyAllButton = copy
+        addArrangedSubview(copy)
+        let status = NSTextField(labelWithString: "")
+        status.font = .systemFont(ofSize: 11)
+        status.textColor = .white
+        status.isHidden = true
+        ocrStatus = status
+        addArrangedSubview(status)
 
         addArrangedSubview(Self.makeConfirmButton(
             symbol: "xmark",
@@ -1619,6 +1750,15 @@ final class AnnotateToolDock: NSStackView {
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("AnnotateToolDock 只在代码里创建")
+    }
+
+    func setOCR(active: Bool, status: String?, canCopy: Bool) {
+        ocrButton?.layer?.backgroundColor = active ? Self.brandYellow.cgColor : NSColor.clear.cgColor
+        ocrButton?.contentTintColor = active ? Self.darkInk : NSColor.white.withAlphaComponent(0.84)
+        copyAllButton?.isHidden = !canCopy
+        ocrStatus?.stringValue = status ?? ""
+        ocrStatus?.isHidden = status == nil
+        invalidateIntrinsicContentSize()
     }
 
     func selectTool(tag: Int?) {

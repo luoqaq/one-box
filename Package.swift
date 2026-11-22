@@ -14,7 +14,7 @@ let package = Package(
         .target(name: "CaptureStore"),
         .target(name: "ClipboardHistory", dependencies: ["ClipboardStore"]),
         .target(name: "Annotation"),
-        .target(name: "ScreenCapture", dependencies: ["Annotation"]),
+        .target(name: "ScreenCapture", dependencies: ["Annotation", "ClipboardHistory"]),
         .target(name: "ColorPicker"),
         .target(name: "ToolLauncherUI", dependencies: ["ToolRegistry"]),
         .target(
