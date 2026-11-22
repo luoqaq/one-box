@@ -1,38 +1,60 @@
 import AppKit
+import ImageIO
 import ScreenCapture
 
-/// 文件在会话结束后保留至少一天，供异步接收方读取；后续启动时清理已退出的旧会话。
+/// 已用于拖拽的文件保留给可能异步读取的接收方。
 @MainActor
 final class ScreenshotShelf {
     private struct Item {
         let url: URL
-        let image: NSImage
+        let thumbnail: NSImage?
     }
+    private static let transferGracePeriod: TimeInterval = 24 * 60 * 60
     private var items: [Item] = []
+    private var draggedURLs: Set<URL> = []
     private var panel: NSPanel?
     private var screen: NSScreen?
-    private let root = FileManager.default.temporaryDirectory.appendingPathComponent("OneBox-ScreenshotShelf", isDirectory: true)
+    private var failure: (message: String, detail: String)?
+    private let root: URL
     private lazy var session = root.appendingPathComponent("\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString)", isDirectory: true)
 
-    init() { cleanOldSessions() }
+    init(root: URL = FileManager.default.temporaryDirectory.appendingPathComponent("OneBox-ScreenshotShelf", isDirectory: true)) {
+        self.root = root
+        cleanOldSessions()
+    }
 
     func add(_ capture: CapturedImage) throws {
         let fm = FileManager.default
         try fm.createDirectory(at: session, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let url = session.appendingPathComponent("截图-\(UUID().uuidString).png")
         try capture.pngData.write(to: url, options: .atomic)
-        items.append(Item(url: url, image: NSImage(cgImage: capture.image, size: capture.pointSize)))
+        let source = CGImageSourceCreateWithData(capture.pngData as CFData, nil)
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: 144,
+        ]
+        let thumbnail = source.flatMap { CGImageSourceCreateThumbnailAtIndex($0, 0, options as CFDictionary) }
+        items.append(Item(url: url, thumbnail: thumbnail.map { NSImage(cgImage: $0, size: .zero) }))
+        failure = nil
         screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
-        refresh()
     }
 
-    var windowIDs: [CGWindowID] { panel.map { [CGWindowID($0.windowNumber)] } ?? [] }
+    var windowIDs: [CGWindowID] {
+        guard let panel, panel.isVisible, let id = CGWindowID(exactly: panel.windowNumber), id != 0 else { return [] }
+        return [id]
+    }
+
+    func reportFailure(_ message: String, detail: String) {
+        failure = (message, detail)
+        screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+    }
+
     func hide() { panel?.orderOut(nil) }
     func clear() { clearItems() }
-    func restore() { if !items.isEmpty { refresh() } }
+    func restore() { refresh() }
 
     private func refresh() {
-        guard !items.isEmpty else { panel?.orderOut(nil); return }
+        guard !items.isEmpty || failure != nil else { panel?.orderOut(nil); return }
         let panel = self.panel ?? makePanel()
         let rootView = NSStackView()
         rootView.orientation = .vertical
@@ -48,24 +70,45 @@ final class ScreenshotShelf {
         let title = NSTextField(labelWithString: "OneBox · 截图暂存  \(items.count) 张")
         title.textColor = .white
         title.font = .systemFont(ofSize: 11, weight: .semibold)
-        let clear = NSButton(title: "清空", target: self, action: #selector(clearItems))
+        let clear = NSButton(title: items.isEmpty ? "关闭" : "清空", target: self, action: #selector(clearItems))
         clear.isBordered = false
         clear.contentTintColor = .lightGray
         header.addArrangedSubview(title)
         header.addArrangedSubview(clear)
         rootView.addArrangedSubview(header)
 
+        if let failure {
+            let label = NSTextField(wrappingLabelWithString: failure.message)
+            label.toolTip = failure.detail
+            label.font = .systemFont(ofSize: 11)
+            label.textColor = .systemYellow
+            rootView.addArrangedSubview(label)
+        }
+        if !items.isEmpty {
+            rootView.addArrangedSubview(makeFilesRow())
+        }
+        panel.contentView = rootView
+        let size = rootView.fittingSize
+        let visible = (screen.flatMap { NSScreen.screens.contains($0) ? $0 : nil } ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? .zero
+        panel.setFrame(NSRect(x: visible.maxX - size.width - 12, y: visible.minY + 12, width: size.width, height: size.height), display: true)
+        panel.orderFrontRegardless()
+    }
+
+    private func makeFilesRow() -> NSView {
+        let markDragged: ([URL]) -> Void = { [weak self] urls in
+            self?.markDragged(urls)
+        }
         let row = NSStackView()
         row.orientation = .horizontal
         row.spacing = 6
         // 窗口保持紧凑；全部项仍可通过横向滚动访问。
         for item in items {
-            let thumb = ShelfDragView(urls: [item.url], image: item.image, title: nil)
+            let thumb = ShelfDragView(urls: [item.url], image: item.thumbnail, title: nil, willDrag: markDragged)
             thumb.widthAnchor.constraint(equalToConstant: 48).isActive = true
             thumb.heightAnchor.constraint(equalToConstant: 42).isActive = true
             row.addArrangedSubview(thumb)
         }
-        let all = ShelfDragView(urls: items.map(\.url), image: nil, title: "拖出全部  \(items.count)")
+        let all = ShelfDragView(urls: items.map(\.url), image: nil, title: "拖出全部  \(items.count)", willDrag: markDragged)
         all.widthAnchor.constraint(equalToConstant: 90).isActive = true
         all.heightAnchor.constraint(equalToConstant: 42).isActive = true
         let scroll = NSScrollView()
@@ -79,17 +122,37 @@ final class ScreenshotShelf {
         content.spacing = 6
         scroll.widthAnchor.constraint(equalToConstant: min(CGFloat(items.count) * 54, 216)).isActive = true
         scroll.heightAnchor.constraint(equalToConstant: 42).isActive = true
-        rootView.addArrangedSubview(content)
-        panel.contentView = rootView
-        let size = rootView.fittingSize
-        let visible = (screen.flatMap { NSScreen.screens.contains($0) ? $0 : nil } ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? .zero
-        panel.setFrame(NSRect(x: visible.maxX - size.width - 12, y: visible.minY + 12, width: size.width, height: size.height), display: true)
-        panel.orderFrontRegardless()
+        return content
     }
 
     @objc private func clearItems() {
+        let fm = FileManager.default
+        for item in items where !draggedURLs.contains(item.url) {
+            try? fm.removeItem(at: item.url)
+        }
+        let transferred = draggedURLs
+        if !transferred.isEmpty {
+            updateLastTransferDate()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.transferGracePeriod) {
+                for url in transferred {
+                    try? FileManager.default.removeItem(at: url)
+                }
+            }
+        }
+        draggedURLs.removeAll()
         items.removeAll()
+        failure = nil
         panel?.orderOut(nil)
+        panel?.contentView = nil
+    }
+
+    private func updateLastTransferDate() {
+        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: session.path)
+    }
+
+    private func markDragged(_ urls: [URL]) {
+        draggedURLs.formUnion(urls)
+        updateLastTransferDate()
     }
 
     private func makePanel() -> NSPanel {
@@ -107,11 +170,15 @@ final class ScreenshotShelf {
 
     private func cleanOldSessions() {
         let fm = FileManager.default
-        guard let dirs = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]) else { return }
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .contentModificationDateKey]
+        guard let dirs = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]) else { return }
         for dir in dirs {
-            guard let date = try? dir.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
-                  Date().timeIntervalSince(date) > 86400,
-                  let pid = Int32(dir.lastPathComponent.split(separator: "-").first ?? ""),
+            let parts = dir.lastPathComponent.split(separator: "-", maxSplits: 1)
+            guard parts.count == 2, UUID(uuidString: String(parts[1])) != nil,
+                  let pid = Int32(parts[0]), pid > 0,
+                  let values = try? dir.resourceValues(forKeys: keys),
+                  values.isDirectory == true, let date = values.contentModificationDate,
+                  Date().timeIntervalSince(date) > Self.transferGracePeriod,
                   kill(pid, 0) == -1, errno == ESRCH else { continue }
             try? fm.removeItem(at: dir)
         }
@@ -123,8 +190,13 @@ private final class ShelfDragView: NSView, NSDraggingSource {
     let urls: [URL]
     let image: NSImage?
     let title: String?
-    init(urls: [URL], image: NSImage?, title: String?) {
-        self.urls = urls; self.image = image; self.title = title
+    let willDrag: ([URL]) -> Void
+
+    init(urls: [URL], image: NSImage?, title: String?, willDrag: @escaping ([URL]) -> Void) {
+        self.urls = urls
+        self.image = image
+        self.title = title
+        self.willDrag = willDrag
         super.init(frame: .zero)
         wantsLayer = true
         layer?.backgroundColor = NSColor.white.withAlphaComponent(0.12).cgColor
@@ -141,6 +213,7 @@ private final class ShelfDragView: NSView, NSDraggingSource {
         }
     }
     override func mouseDown(with event: NSEvent) {
+        willDrag(urls)
         let dragItems = urls.map { url in
             let item = NSDraggingItem(pasteboardWriter: url as NSURL)
             item.setDraggingFrame(bounds, contents: image ?? NSImage(systemSymbolName: "photo.on.rectangle", accessibilityDescription: nil))

@@ -417,7 +417,7 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
             do {
                 baseCaptured = try crop(exportSelection)
             } catch {
-                finish(.canceled)
+                finish(.failed(error.localizedDescription))
                 return
             }
         case .annotateOnly(let captured):
@@ -432,7 +432,7 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
         )
         do {
             let rendered = try AnnotationRenderer.render(base: baseCaptured.image, annotations: exportAnnotations)
-            let png = try AnnotationRenderer.pngData(base: baseCaptured.image, annotations: exportAnnotations)
+            let png = try ScreenCaptureService.pngData(of: rendered)
             let result = CapturedImage(
                 image: rendered,
                 pngData: png,

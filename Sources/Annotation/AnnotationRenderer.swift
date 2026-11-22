@@ -50,9 +50,15 @@ public enum AnnotationRenderer {
         context.draw(base, in: CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)))
 
         // 打码采样必须取自原始 base 图，先于任何标注绘制单独提取。
-        let mosaicSource: [UInt8]? = effective.contains { $0.kind == .mosaic }
-            ? Self.pixelBuffer(of: base, width: width, height: height, colorSpace: colorSpace)
-            : nil
+        let mosaicSource: [UInt8]?
+        if effective.contains(where: { $0.kind == .mosaic }) {
+            guard let pixels = Self.pixelBuffer(of: base, width: width, height: height, colorSpace: colorSpace) else {
+                throw RenderError.cannotCreateContext
+            }
+            mosaicSource = pixels
+        } else {
+            mosaicSource = nil
+        }
 
         let pixelWidth = CGFloat(width)
         let pixelHeight = CGFloat(height)
@@ -334,15 +340,16 @@ public enum AnnotationRenderer {
     }
 
     /// 把图像按原始像素提取为 RGBA8 缓冲，用于打码采样。
-    private static func pixelBuffer(of image: CGImage, width: Int, height: Int, colorSpace: CGColorSpace) -> [UInt8] {
+    private static func pixelBuffer(of image: CGImage, width: Int, height: Int, colorSpace: CGColorSpace) -> [UInt8]? {
         var buffer = [UInt8](repeating: 0, count: width * height * 4)
-        buffer.withUnsafeMutableBytes { raw in
+        let drewImage = buffer.withUnsafeMutableBytes { raw -> Bool in
             guard let context = Self.makeContext(width: width, height: height, colorSpace: colorSpace, data: raw.baseAddress) else {
-                return
+                return false
             }
             context.interpolationQuality = .none
             context.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)))
+            return true
         }
-        return buffer
+        return drewImage ? buffer : nil
     }
 }

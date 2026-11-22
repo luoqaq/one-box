@@ -376,9 +376,11 @@ final class WindowRouter {
                 try screenshotShelf.add(captured)
                 model.registry.registerUse("screenshots")
             } catch {
-                model.showToast("暂存失败：\(error.localizedDescription)")
+                screenshotShelf.reportFailure("暂存失败，请重新截图", detail: error.localizedDescription)
             }
-        case .failed(let reason): model.showToast("截图处理失败：\(reason)")
+        case .failed(let reason):
+            guard model.registry.isEnabled("screenshots") else { return }
+            screenshotShelf.reportFailure("截图处理失败，请重新截图", detail: reason)
         }
     }
 

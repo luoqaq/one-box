@@ -184,8 +184,12 @@ public final class ScreenCaptureService {
             if let image = try? await captureFullScreenImage(screen: screen, excludingWindowIDs: excludingWindowIDs) {
                 fullImage = image
             } else {
-                guard excludingWindowIDs.isEmpty else {
-                    throw ScreenCaptureError.captureFailed("带窗口排除的屏幕捕获失败")
+                if !excludingWindowIDs.isEmpty {
+                    let visible = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]]
+                    let windowIDs = visible?.compactMap { $0[kCGWindowNumber as String] as? CGWindowID }
+                    guard let windowIDs, Set(windowIDs).isDisjoint(with: excludingWindowIDs) else {
+                        throw ScreenCaptureError.captureFailed("带窗口排除的屏幕捕获失败")
+                    }
                 }
                 fullImage = try await captureScreenKitRect(
                     screen: screen,

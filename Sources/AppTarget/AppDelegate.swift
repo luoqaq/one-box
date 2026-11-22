@@ -40,9 +40,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         router = WindowRouter(model: model)
         router.onToggleToolEnabled = { [weak self] id in
             self?.model.registry.toggleEnabled(id)
-            if id == "screenshots", self?.model.registry.isEnabled(id) == false {
-                self?.router.screenshotToolDisabled()
-            }
         }
 
         toolEngine = ToolEngine(model: model) { [weak self] event in
@@ -68,7 +65,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.settings.$hotkeyClipboard.dropFirst().sink { [weak self] _ in self?.syncHotkeys() }.store(in: &cancellables)
         model.settings.$hotkeyCapture.dropFirst().sink { [weak self] _ in self?.syncHotkeys() }.store(in: &cancellables)
         model.settings.$hotkeyColorPicker.dropFirst().sink { [weak self] _ in self?.syncHotkeys() }.store(in: &cancellables)
-        model.registry.$states.dropFirst().sink { [weak self] _ in self?.syncHotkeys() }.store(in: &cancellables)
+        model.registry.$states.dropFirst().receive(on: RunLoop.main).sink { [weak self] states in
+            guard let self else { return }
+            self.syncHotkeys()
+            if states["screenshots"]?.enabled == false {
+                self.router.screenshotToolDisabled()
+            }
+        }.store(in: &cancellables)
         model.settings.$showInDock.dropFirst().sink { [weak self] _ in
             self?.applyDockVisibility()
         }.store(in: &cancellables)
