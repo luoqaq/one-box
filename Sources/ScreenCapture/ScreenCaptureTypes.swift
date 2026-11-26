@@ -21,6 +21,41 @@ public struct CapturedImage: Sendable {
     }
 }
 
+/// 一次短录屏的请求：范围、选区（AppKit 全局坐标）与双路音频开关。
+public struct RecordingRequest: Sendable {
+    /// 录制范围（当前选区 / 全屏）。
+    public var scope: RecordingScope
+    /// 录制区域（AppKit 全局坐标，y 轴向上）；全屏时为整屏 frame。
+    public var selectionRect: CGRect
+    /// 是否录制系统声音（capturesAudio）。
+    public var captureSystemAudio: Bool
+    /// 是否录制麦克风（captureMicrophone）；未授权时由录制服务降级为 false。
+    public var captureMicrophone: Bool
+
+    public init(
+        scope: RecordingScope,
+        selectionRect: CGRect,
+        captureSystemAudio: Bool,
+        captureMicrophone: Bool
+    ) {
+        self.scope = scope
+        self.selectionRect = selectionRect
+        self.captureSystemAudio = captureSystemAudio
+        self.captureMicrophone = captureMicrophone
+    }
+}
+
+/// 录屏音频开关的初始值（由设置持久化传入，确认后回写）。
+public struct RecordingAudioOptions: Sendable {
+    public var captureSystemAudio: Bool
+    public var captureMicrophone: Bool
+
+    public init(captureSystemAudio: Bool = false, captureMicrophone: Bool = false) {
+        self.captureSystemAudio = captureSystemAudio
+        self.captureMicrophone = captureMicrophone
+    }
+}
+
 /// 选区 / 贴图标注交互的最终结果：取消，或返回可直接复制的截图。
 public enum SelectionOutcome: Sendable {
     /// 用户按 Esc、点击「取消」或选区无效。
@@ -29,6 +64,11 @@ public enum SelectionOutcome: Sendable {
     case selected(CapturedImage)
     /// 用户选择暂存已渲染图片。
     case staged(CapturedImage)
+    /// 用户选择贴图：最终图像 + 选区全局坐标（AppKit，用于原地弹出贴图；
+    /// 贴图标注复用模式下为图片在屏幕上的居中展示区域）。
+    case pinned(CapturedImage, CGRect)
+    /// 用户确认开始短录屏：遮罩已撤下，由上层启动录制服务。
+    case record(RecordingRequest)
     /// 最终图像无法渲染，不能交付未标注原图。
     case failed(String)
 }

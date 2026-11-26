@@ -41,6 +41,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         router.onToggleToolEnabled = { [weak self] id in
             self?.model.registry.toggleEnabled(id)
         }
+        router.onRecordingStatus = { [weak self] text in
+            self?.applyRecordingStatus(text)
+        }
 
         toolEngine = ToolEngine(model: model) { [weak self] event in
             self?.router.open(event)
@@ -81,6 +84,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         model.reloadClipboardRecords()
         model.reloadCaptures()
+        model.reloadRecordings()
     }
 
     /// 按偏好切换 Dock 可见性：`.regular` 显示，`.accessory` 隐藏（菜单栏 Agent 形态）。
@@ -165,6 +169,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             statusItem.button?.performClick(nil)
             statusItem.menu = nil
         } else {
+            // 录制中点击菜单栏 = 停止并保存。
+            if router.isRecording {
+                router.stopRecordingFromMenuBar()
+                return
+            }
             // 设置了「点击菜单栏默认打开」剪贴板历史时直达。
             if model.settings.defaultOpenLauncher {
                 router.toggleLauncher()
@@ -175,6 +184,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 router.toggleLauncher()
             }
         }
+    }
+
+    // MARK: 录制中菜单栏联动
+
+    /// 录制开始：状态项切换为红点 + 等宽计时；结束（nil）恢复叮当口袋图标。
+    private func applyRecordingStatus(_ text: String?) {
+        guard let button = statusItem?.button else { return }
+        if let text {
+            statusItem.length = NSStatusItem.variableLength
+            button.image = Self.recordingDotIcon()
+            button.image?.isTemplate = false
+            button.attributedTitle = NSAttributedString(
+                string: " \(text)",
+                attributes: [
+                    .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .bold),
+                    .foregroundColor: NSColor(srgbRed: 239 / 255, green: 68 / 255, blue: 68 / 255, alpha: 1),
+                ]
+            )
+            button.toolTip = "OneBox 正在录屏，点击停止并保存"
+        } else {
+            statusItem.length = NSStatusItem.squareLength
+            button.image = Self.menuBarIcon()
+            button.image?.isTemplate = true
+            button.attributedTitle = NSAttributedString(string: "")
+            button.title = ""
+            button.contentTintColor = nil
+            button.toolTip = nil
+        }
+    }
+
+    /// 菜单栏录制红点（非模板，保持正红）。
+    private static func recordingDotIcon() -> NSImage {
+        let size = NSSize(width: 12, height: 18)
+        let image = NSImage(size: size, flipped: false) { rect in
+            NSColor(srgbRed: 239 / 255, green: 68 / 255, blue: 68 / 255, alpha: 1).setFill()
+            NSBezierPath(ovalIn: NSRect(x: 1, y: 4, width: 10, height: 10)).fill()
+            return true
+        }
+        image.isTemplate = false
+        return image
     }
 
     private func makeMenu() -> NSMenu {
@@ -305,6 +354,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        router?.shutdownRecording()
         model.clipboardService.stop()
     }
 }

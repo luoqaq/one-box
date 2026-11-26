@@ -21,6 +21,7 @@ public struct LauncherView: View {
     let onQuickAction: (ToolDestination) -> Void
     let onOpenSettings: (LauncherSettingsTarget) -> Void
     let onToggleEnabled: (String) -> Void
+    let onClose: () -> Void
 
     @State private var searchText = ""
     @State private var filter: LauncherFilter = .all
@@ -36,7 +37,8 @@ public struct LauncherView: View {
         onOpenConfig: @escaping (ToolDestination) -> Void,
         onQuickAction: @escaping (ToolDestination) -> Void,
         onOpenSettings: @escaping (LauncherSettingsTarget) -> Void,
-        onToggleEnabled: @escaping (String) -> Void
+        onToggleEnabled: @escaping (String) -> Void,
+        onClose: @escaping () -> Void
     ) {
         self._registry = ObservedObject(wrappedValue: registry)
         self.hotkeyLabel = hotkeyLabel
@@ -45,6 +47,7 @@ public struct LauncherView: View {
         self.onQuickAction = onQuickAction
         self.onOpenSettings = onOpenSettings
         self.onToggleEnabled = onToggleEnabled
+        self.onClose = onClose
     }
 
     /// 过滤 + 排序后的当前列表（上下键选择共用）。
@@ -102,6 +105,7 @@ public struct LauncherView: View {
                 HStack(spacing: 6) {
                     filterSegmented
                     LauncherIconButton(icon: .gear, title: "偏好设置 (⌘,)") { onOpenSettings(.general) }
+                    WindowCloseButton(action: onClose)
                 }
             }
             .padding(.horizontal, 16)
@@ -360,6 +364,20 @@ public struct LauncherView: View {
 
     private func showToast(_ text: String) {
         withAnimation(.easeInOut(duration: 0.16)) { toast = text }
+    }
+}
+
+public struct WindowCloseButton: View {
+    let action: () -> Void
+
+    public init(action: @escaping () -> Void) {
+        self.action = action
+    }
+
+    public var body: some View {
+        LauncherIconButton(icon: .close, title: "关闭窗口 (⌘W)", action: action)
+            .accessibilityLabel("关闭窗口")
+            .keyboardShortcut("w", modifiers: .command)
     }
 }
 

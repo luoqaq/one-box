@@ -69,6 +69,10 @@ public final class AppSettings: ObservableObject {
     @Published public var captureMaxRecords: Int { didSet { defaults.set(captureMaxRecords, forKey: prefix + ".capture.maxRecords") } }
     @Published public var captureSaveDirectory: String { didSet { defaults.set(captureSaveDirectory, forKey: prefix + ".capture.saveDirectory") } }
 
+    /// 录屏双路音频开关（记住上次选择，默认均关闭）。
+    @Published public var recordingCaptureSystemAudio: Bool { didSet { defaults.set(recordingCaptureSystemAudio, forKey: prefix + ".recording.captureSystemAudio") } }
+    @Published public var recordingCaptureMicrophone: Bool { didSet { defaults.set(recordingCaptureMicrophone, forKey: prefix + ".recording.captureMicrophone") } }
+
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         launchAtLogin = defaults.bool(forKey: prefix + ".launchAtLogin")
@@ -87,6 +91,8 @@ public final class AppSettings: ObservableObject {
         captureMaxRecords = defaults.object(forKey: prefix + ".capture.maxRecords") as? Int ?? 100
         captureSaveDirectory = defaults.string(forKey: prefix + ".capture.saveDirectory")
             ?? NSHomeDirectory() + "/Pictures/OneBox"
+        recordingCaptureSystemAudio = defaults.bool(forKey: prefix + ".recording.captureSystemAudio")
+        recordingCaptureMicrophone = defaults.bool(forKey: prefix + ".recording.captureMicrophone")
     }
 
     public func hotkey(for id: String) -> HotKeySpec {

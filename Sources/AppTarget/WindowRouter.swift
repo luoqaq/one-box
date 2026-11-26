@@ -21,15 +21,38 @@ final class WindowRouter {
     private var clipboardWindow: NSWindow?
     private var screenshotsWindow: NSWindow?
     private let screenshotShelf = ScreenshotShelf()
+    private let pinManager = PinWindowManager()
+    private let recordingHUD = RecordingHUDController()
+    private let recordingShelf = RecordingDeliveryShelf()
     private var captureInProgress = false
+    /// 录制会话进行中（含 starting/finishing），供菜单栏点击直接停止。
+    private(set) var isRecording = false
+    /// 菜单栏联动：录制中每秒回调计时文案，结束回调 nil。
+    var onRecordingStatus: (String?) -> Void = { _ in }
 
     var onToggleToolEnabled: (String) -> Void = { _ in }
 
     init(model: AppModel) {
         self.model = model
+        recordingHUD.onStop = { [weak self] in
+            Task { @MainActor [weak self] in await self?.finishRecording(discard: false) }
+        }
+        recordingHUD.onDiscard = { [weak self] in
+            Task { @MainActor [weak self] in await self?.finishRecording(discard: true) }
+        }
+        recordingHUD.onTick = { [weak self] text in
+            self?.onRecordingStatus(text)
+        }
     }
 
-    func screenshotToolDisabled() { screenshotShelf.clear() }
+    func screenshotToolDisabled() {
+        screenshotShelf.clear()
+        pinManager.closeAll()
+        recordingShelf.clear()
+        if isRecording {
+            Task { @MainActor [weak self] in await self?.finishRecording(discard: true) }
+        }
+    }
 
     func applyAppearance(_ appearance: NSAppearance?) {
         for window in [launcherPanel, clipboardWindow, screenshotsWindow].compactMap({ $0 }) {
@@ -148,7 +171,8 @@ final class WindowRouter {
             },
             onToggleEnabled: { [weak self] id in
                 self?.onToggleToolEnabled(id)
-            }
+            },
+            onClose: { [weak self] in self?.hideLauncher() }
         )
     }
 
@@ -200,8 +224,12 @@ final class WindowRouter {
                         window.orderOut(nil)
                         self?.showLauncher()
                     },
+                    onClose: { [weak window] in window?.close() },
                     onOpenCapture: { [weak self] in
                         self?.startSelectionCapture()
+                    },
+                    onPinToScreen: { [weak self] record in
+                        self?.pinClipboardRecord(record)
                     },
                     initialSubView: initialSubView
                 )
@@ -213,8 +241,12 @@ final class WindowRouter {
                     window.orderOut(nil)
                     self?.showLauncher()
                 },
+                onClose: { [weak window] in window?.close() },
                 onOpenCapture: { [weak self] in
                     self?.startSelectionCapture()
+                },
+                onPinToScreen: { [weak self] record in
+                    self?.pinClipboardRecord(record)
                 },
                 initialSubView: .config
             )
@@ -237,11 +269,15 @@ final class WindowRouter {
                     window.orderOut(nil)
                     self?.showLauncher()
                 },
+                onClose: { [weak window] in window?.close() },
                 onStartCapture: { [weak self] in
                     self?.startSelectionCapture()
                 },
                 onAnnotate: { [weak self] record in
                     self?.annotateCaptureRecord(record)
+                },
+                onPinToScreen: { [weak self] record in
+                    self?.pinCaptureRecord(record)
                 },
                 initialSubView: initialSubView
             )
@@ -256,10 +292,12 @@ final class WindowRouter {
     func showSettings(initialPanel: SettingsWindowView.Panel = .general) {
         let panel = launcherPanel ?? makeLauncherPanel()
         panel.contentView = NSHostingView(rootView:
-            SettingsWindowView(model: model, initialPanel: initialPanel, onClose: { [weak self] in
-                // 返回百宝袋列表，面板保持打开；点窗外失焦则由 hidesOnDeactivate 整面板收起。
-                self?.showLauncher()
-            })
+            SettingsWindowView(
+                model: model,
+                initialPanel: initialPanel,
+                onBack: { [weak self] in self?.showLauncher() },
+                onClose: { [weak self] in self?.hideLauncher() }
+            )
         )
         presentLauncherPanel(panel)
     }
@@ -267,6 +305,10 @@ final class WindowRouter {
     /// 从最近截图记录进入贴图标注。
     func annotateCaptureRecord(_ record: CaptureRecord) {
         guard !captureInProgress else { return }
+        guard !isRecording else {
+            model.showToast("正在录屏中，请先停止当前录制")
+            return
+        }
         captureInProgress = true
         Task { @MainActor in
             defer { captureInProgress = false }
@@ -330,9 +372,14 @@ final class WindowRouter {
             return
         }
         guard !captureInProgress else { return }
+        guard !isRecording else {
+            model.showToast("正在录屏中，请先停止当前录制")
+            return
+        }
         captureInProgress = true
         hideLauncher()
         screenshotsWindow?.orderOut(nil)
+        // 只排除暂存条：屏幕贴图故意保留在画面内，方便把贴图与底层内容一起截入。
         let excludedWindowIDs = screenshotShelf.windowIDs
         screenshotShelf.hide()
         Task { @MainActor in
@@ -351,7 +398,13 @@ final class WindowRouter {
                     }
                     model.showToast("屏幕录制权限已开启，若仍无法截图请重启 OneBox")
                 }
-                let outcome = try await model.captureService.requestSelectionCapture(excludingWindowIDs: excludedWindowIDs)
+                let outcome = try await model.captureService.requestSelectionCapture(
+                    excludingWindowIDs: excludedWindowIDs,
+                    audioDefaults: RecordingAudioOptions(
+                        captureSystemAudio: model.settings.recordingCaptureSystemAudio,
+                        captureMicrophone: model.settings.recordingCaptureMicrophone
+                    )
+                )
                 handleCaptureOutcome(outcome)
             } catch let error as ScreenCaptureError {
                 if case .notAuthorized = error {
@@ -370,6 +423,12 @@ final class WindowRouter {
         switch outcome {
         case .canceled: break
         case .selected(let captured): handleConfirmedCapture(captured)
+        case .record(let request):
+            startRecording(request)
+        case .pinned(let captured, let globalRect):
+            // 贴图一步完成：同步复制 + 最近截图入库，再原地弹出贴图
+            handleConfirmedCapture(captured)
+            pinManager.pin(captured: captured, at: globalRect)
         case .staged(let captured):
             guard model.registry.isEnabled("screenshots") else { return }
             do {
@@ -397,6 +456,153 @@ final class WindowRouter {
                 model.reloadCaptures()
             }
         }
+    }
+
+    // MARK: 短录屏流程
+
+    /// 选区确认录屏：先亮红框与控制条（拿到排除用 windowID），再启动录制引擎。
+    private func startRecording(_ request: RecordingRequest) {
+        guard !isRecording else {
+            model.showToast("已有录制进行中")
+            return
+        }
+        // 记住上次音频选择
+        model.settings.recordingCaptureSystemAudio = request.captureSystemAudio
+        model.settings.recordingCaptureMicrophone = request.captureMicrophone
+
+        let screens = NSScreen.screens.map {
+            RecordingScreen(frame: $0.frame, scale: $0.backingScaleFactor)
+        }
+        guard let plan = RecordingPlanner.plan(request: request, screens: screens) else {
+            model.showToast("录屏区域无效，请重新框选")
+            return
+        }
+        let screen = screens[plan.screenIndex]
+        let region = request.selectionRect.intersection(screen.frame)
+        let effectiveMic = request.captureMicrophone && MicrophonePermission.isAuthorized
+        let audioLabels = RecordingPlanner.audioLabels(
+            system: request.captureSystemAudio,
+            microphone: effectiveMic
+        )
+
+        isRecording = true
+        let windowIDs = recordingHUD.show(region: region, scope: request.scope, audioLabels: audioLabels)
+        if plan.clampedToSingleScreen {
+            model.showToast("跨屏选区已按主选区所在屏录制")
+        }
+        Task { @MainActor in
+            do {
+                _ = try await model.recordingService.start(request: request, excludingWindowIDs: windowIDs)
+                model.registry.registerUse("screenshots")
+            } catch {
+                isRecording = false
+                onRecordingStatus(nil)
+                recordingHUD.teardown()
+                model.showToast("录屏启动失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// 菜单栏红色胶囊点击 = 停止并保存。
+    func stopRecordingFromMenuBar() {
+        guard isRecording else { return }
+        Task { @MainActor [weak self] in await self?.finishRecording(discard: false) }
+    }
+
+    /// 停止/放弃录制：只有落盘完成回调后才入库并弹交付条；放弃直接删临时文件。
+    private func finishRecording(discard: Bool) async {
+        guard isRecording else { return }
+        isRecording = false
+        onRecordingStatus(nil)
+        recordingHUD.teardown()
+        if discard {
+            await model.recordingService.discard()
+            model.showToast("已放弃本次录制")
+            return
+        }
+        do {
+            let result = try await model.recordingService.stop()
+            let record = try await model.recordingStore.insert(
+                tempFile: result.fileURL,
+                durationSeconds: result.durationSeconds,
+                width: result.width,
+                height: result.height,
+                hasSystemAudio: result.hasSystemAudio,
+                hasMicrophone: result.hasMicrophone
+            )
+            _ = try? await model.recordingStore.enforceRetention(limit: 30, days: 14)
+            model.reloadRecordings()
+            let fileURL = await model.recordingStore.fileURL(of: record)
+            let thumbnailURL = await model.recordingStore.thumbnailURL(of: record)
+            recordingShelf.show(record: record, fileURL: fileURL, thumbnailURL: thumbnailURL)
+        } catch {
+            model.showToast("录屏保存失败：\(error.localizedDescription)")
+        }
+    }
+
+    /// 退出 App 前优雅收尾：停止会话并删除半成品临时文件（最多等 2 秒，不阻塞退出）。
+    func shutdownRecording() {
+        recordingShelf.clear()
+        recordingHUD.teardown()
+        guard isRecording || model.recordingService.state != .idle else { return }
+        isRecording = false
+        onRecordingStatus(nil)
+        let service = model.recordingService
+        var done = false
+        Task { @MainActor in
+            await service.discard()
+            done = true
+        }
+        let deadline = Date().addingTimeInterval(2)
+        while !done, Date() < deadline {
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        }
+    }
+
+
+    // MARK: 贴到屏幕（工作台入口）
+
+    private func pinCaptureRecord(_ record: CaptureRecord) {
+        Task { @MainActor in
+            let url = await model.captureStore.fileURL(of: record)
+            guard let data = try? Data(contentsOf: url),
+                  let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                model.showToast("读取截图文件失败")
+                return
+            }
+            pinImage(image, pngData: data)
+        }
+    }
+
+    private func pinClipboardRecord(_ record: ClipboardRecord) {
+        guard record.kind == .image else {
+            model.showToast("仅图片记录支持贴到屏幕")
+            return
+        }
+        Task { @MainActor in
+            guard let url = await model.clipboardStore.imageURL(of: record),
+                  let data = try? Data(contentsOf: url),
+                  let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                model.showToast("读取图片失败")
+                return
+            }
+            pinImage(image, pngData: data)
+        }
+    }
+
+    /// 以主屏 backingScale 折算 point 尺寸，贴图按 Retina 清晰度显示；居中弹出（复用级联）。
+    private func pinImage(_ image: CGImage, pngData: Data) {
+        let scale = NSScreen.main?.backingScaleFactor ?? 2
+        let captured = CapturedImage(
+            image: image,
+            pngData: pngData,
+            pointSize: CGSize(width: CGFloat(image.width) / scale, height: CGFloat(image.height) / scale),
+            pixelSize: CGSize(width: image.width, height: image.height)
+        )
+        pinManager.pin(captured: captured, at: .zero)
+        model.showToast("已贴到屏幕")
     }
 
     private func writeTextToPasteboard(_ text: String) {

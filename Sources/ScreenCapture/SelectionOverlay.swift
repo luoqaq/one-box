@@ -1,5 +1,6 @@
 import AppKit
 import Annotation
+import AVFoundation
 import VisionKit
 import ClipboardHistory
 
@@ -8,6 +9,8 @@ enum OverlayCompletion {
     case canceled
     case confirmed(CapturedImage)
     case staged(CapturedImage)
+    case pinned(CapturedImage, CGRect)
+    case record(RecordingRequest)
     case failed(String)
 }
 
@@ -114,9 +117,9 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
     }
 
     private static let handleHitSlop: CGFloat = 11
-    /// 边框拖动环带向选区外侧偏置，把内部尽量让给贴边标注起笔。
+    /// 边框拖动环带向选区外侧偏置，既方便边缘命中拖动，又把内部留给标注起笔。
     private static let frameHitOutset: CGFloat = 12
-    private static let frameHitInset: CGFloat = 3
+    private static let frameHitInset: CGFloat = 5
     private static let selectionBorderWidth: CGFloat = 3
 
     private var selectionDrag: SelectionDragKind?
@@ -144,6 +147,16 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
     private var lockedDragCursor: NSCursor?
     private var appliedCursor: NSCursor?
 
+    /// 短录屏范围（仅实时选区模式有意义）；切全屏前的选区用于 R 切回。
+    private var recordingScope: RecordingScope = .selection
+    private var selectionBeforeFullscreen: CGRect?
+    /// 录屏音频开关（用户选择，持久化由上层回写）；麦克风未授权时温和降级。
+    private var recordSystemAudio = false
+    private var recordMicrophone = false
+    private var recordMicDenied = false
+    private var activePopover: DockPopover?
+    private weak var popoverAnchorView: NSView?
+
     fileprivate static let palette: [AnnotationColor] = [
         .red, .blue, .yellow, .green, .white,
     ]
@@ -155,10 +168,14 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
     /// 全屏定格后并行框选调整与标注。
     static func run(
         snapshots: [ScreenSnapshot],
+        audioDefaults: RecordingAudioOptions = RecordingAudioOptions(),
         crop: @escaping @MainActor (CGRect) throws -> CapturedImage
     ) async -> OverlayCompletion {
         let controller = SelectionOverlayController()
         controller.mode = .live(snapshots: snapshots, crop: crop)
+        controller.recordSystemAudio = audioDefaults.captureSystemAudio
+        controller.recordMicrophone = audioDefaults.captureMicrophone
+        controller.recordMicDenied = MicrophonePermission.isDenied
         current = controller
         return await withCheckedContinuation { continuation in
             MainActor.assumeIsolated {
@@ -185,7 +202,8 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
             return
         }
         self.continuation = continuation
-        activeTool = nil
+        // 框选完成后默认即处于矩形框标注态，选区内直接拖拽即可画框；拖边框移动，拖控制点缩放。
+        activeTool = .rectangle
         NSCursor.crosshair.push()
     }
 
@@ -272,6 +290,7 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
     }
 
     private func dismissChrome() {
+        closePopover()
         toolDock?.removeFromSuperview()
         textField?.removeFromSuperview()
         toolDock = nil
@@ -293,6 +312,10 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
         }
         switch event.keyCode {
         case 53: // Esc
+            if activePopover != nil {
+                closePopover()
+                return nil
+            }
             if textField != nil {
                 cancelTextInput()
                 return nil
@@ -324,6 +347,19 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
                 redoAnnotation()
             } else {
                 undoAnnotation()
+            }
+            return nil
+        }
+        // F / R：录屏范围快捷切换（选区 ⇄ 全屏预览）
+        if isLiveMode, textField == nil,
+           event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
+           let characters = event.charactersIgnoringModifiers,
+           let action = RecordingScope.keyAction(forKey: characters) {
+            switch action {
+            case .toggle:
+                applyRecordingScope(recordingScope == .fullscreen ? .selection : .fullscreen)
+            case .select(let scope):
+                applyRecordingScope(scope)
             }
             return nil
         }
@@ -400,7 +436,14 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
         }
     }
 
-    private func confirmAndFinish(stage: Bool = false) {
+    /// 确认后的交付方式：复制 / 暂存 / 贴图（贴图额外携带选区全局坐标）。
+    private enum Delivery {
+        case copy
+        case stage
+        case pin
+    }
+
+    private func confirmAndFinish(delivery: Delivery = .copy) {
         guard let selection = selectionRect, let mode else { return }
         commitTextInput()
 
@@ -439,7 +482,14 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
                 pointSize: baseCaptured.pointSize,
                 pixelSize: CGSize(width: rendered.width, height: rendered.height)
             )
-            finish(stage ? .staged(result) : .confirmed(result))
+            switch delivery {
+            case .copy:
+                finish(.confirmed(result))
+            case .stage:
+                finish(.staged(result))
+            case .pin:
+                finish(.pinned(result, exportSelection))
+            }
         } catch {
             finish(.failed(error.localizedDescription))
         }
@@ -487,7 +537,8 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
 
     // MARK: - dock 动作
 
-    @objc func toolButtonTapped(_ sender: NSButton) {
+    @objc func toolButtonTapped(_ sender: NSControl) {
+        closePopover()
         exitOCR()
         guard let tool = AnnotateTool(rawValue: sender.tag) else { return }
         commitTextInput()
@@ -510,19 +561,25 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
         commitTextInput()
         strokeColor = Self.palette[index]
         toolDock?.selectColor(index: index)
+        activePopover?.refreshStyle(colorIndex: index, strokeTag: strokePreset.rawValue)
     }
 
-    @objc func strokePresetTapped(_ sender: NSButton) {
+    @objc func strokePresetTapped(_ sender: NSControl) {
         guard let preset = StrokePreset(rawValue: sender.tag) else { return }
         commitTextInput()
         strokePreset = preset
         toolDock?.selectStroke(tag: preset.rawValue)
+        activePopover?.refreshStyle(
+            colorIndex: Self.palette.firstIndex(of: strokeColor) ?? 0,
+            strokeTag: preset.rawValue
+        )
         if annotateDragStart != nil {
             refresh()
         }
     }
 
-    @objc func historyButtonTapped(_ sender: NSButton) {
+    @objc func historyButtonTapped(_ sender: NSControl) {
+        closePopover()
         guard let tag = AnnotateToolDock.HistoryTag(rawValue: sender.tag) else { return }
         switch tag {
         case .undo:
@@ -532,7 +589,8 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
         }
     }
 
-    @objc func confirmButtonTapped(_ sender: NSButton) {
+    @objc func confirmButtonTapped(_ sender: NSControl) {
+        closePopover()
         guard let tag = AnnotateToolDock.ActionTag(rawValue: sender.tag) else { return }
         switch tag {
         case .confirm:
@@ -540,8 +598,185 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
         case .cancel:
             finish(.canceled)
         case .stage:
-            confirmAndFinish(stage: true)
+            confirmAndFinish(delivery: .stage)
         }
+    }
+
+    /// 贴图：一步完成——退出选区、渲染成品，由 WindowRouter 原地弹出贴图并同步复制。
+    @objc func pinButtonTapped(_ sender: NSControl) {
+        closePopover()
+        guard selectionRect != nil else { return }
+        confirmAndFinish(delivery: .pin)
+    }
+
+    // MARK: - 二层下拉弹层
+
+    @objc func shapeCaretTapped(_ sender: NSControl) {
+        togglePopover(.shape, anchor: sender)
+    }
+
+    @objc func styleCaretTapped(_ sender: NSControl) {
+        togglePopover(.style, anchor: sender)
+    }
+
+    @objc func recordCaretTapped(_ sender: NSControl) {
+        guard isLiveMode else { return }
+        togglePopover(.record, anchor: sender)
+    }
+
+    @objc func shapeOptionTapped(_ sender: NSControl) {
+        guard let tool = AnnotateTool(rawValue: sender.tag) else { return }
+        exitOCR()
+        commitTextInput()
+        activeTool = tool
+        toolDock?.selectTool(tag: tool.rawValue)
+        closePopover()
+        refresh()
+    }
+
+    @objc func recordScopeTapped(_ sender: NSControl) {
+        applyRecordingScope(sender.tag == 1 ? .fullscreen : .selection)
+    }
+
+    /// 音频开关：tag 0 = 系统声音，tag 1 = 麦克风。首次开麦克风时异步请求授权，拒绝时温和降级。
+    @objc func recordAudioTapped(_ sender: NSControl) {
+        switch sender.tag {
+        case 0:
+            recordSystemAudio.toggle()
+        case 1:
+            recordMicrophone.toggle()
+            if recordMicrophone {
+                switch AVCaptureDevice.authorizationStatus(for: .audio) {
+                case .authorized:
+                    recordMicDenied = false
+                case .notDetermined:
+                    recordMicDenied = false
+                    Task { @MainActor [weak self] in
+                        let granted = await MicrophonePermission.requestAccess()
+                        guard let self else { return }
+                        self.recordMicDenied = !granted
+                        self.refreshRecordPopover()
+                    }
+                default:
+                    recordMicDenied = true
+                }
+            } else {
+                recordMicDenied = false
+            }
+        default:
+            break
+        }
+        refreshRecordPopover()
+    }
+
+    @objc func openMicSettingsTapped(_ sender: NSControl) {
+        NSWorkspace.shared.open(MicrophonePermission.settingsURL)
+    }
+
+    /// 确认开始录制：锁定范围与音频选择，撤下遮罩后由上层启动录制服务。
+    @objc func recordStartTapped(_ sender: NSControl) {
+        guard isLiveMode, let selectionRect else { return }
+        let request = RecordingRequest(
+            scope: recordingScope,
+            selectionRect: selectionRect,
+            captureSystemAudio: recordSystemAudio,
+            captureMicrophone: recordMicrophone
+        )
+        finish(.record(request))
+    }
+
+    /// 当前麦克风实际生效状态（未授权时降级为仅画面/系统声）。
+    private var recordEffectiveMicrophone: Bool {
+        recordMicrophone && !recordMicDenied
+    }
+
+    /// 音频/范围变化后刷新录屏弹层内容与落位（弹层保持打开）。
+    private func refreshRecordPopover() {
+        guard let popover = activePopover, popover.kind == .record,
+              let anchor = popoverAnchorView, let hostWindow = anchor.window else { return }
+        popover.updateRecording(
+            scope: recordingScope,
+            systemAudio: recordSystemAudio,
+            microphone: recordEffectiveMicrophone,
+            micWanted: recordMicrophone,
+            micDenied: recordMicDenied
+        )
+        let anchorGlobal = hostWindow.convertToScreen(anchor.convert(anchor.bounds, to: nil))
+        let size = popover.fittingSize
+        let screen = NSScreen.screens.first { $0.frame.intersects(anchorGlobal) } ?? NSScreen.main
+        let frame = DockPopoverLayout.popoverFrame(
+            anchor: anchorGlobal,
+            size: size,
+            screen: screen?.frame ?? anchorGlobal
+        )
+        place(popover, origin: frame.origin, size: frame.size)
+    }
+
+    private func applyRecordingScope(_ scope: RecordingScope) {
+        guard isLiveMode, scope != recordingScope else { return }
+        switch scope {
+        case .fullscreen:
+            selectionBeforeFullscreen = selectionRect
+            let frames = NSScreen.screens.map(\.frame)
+            if let frame = RecordingScope.fullscreenFrame(forSelection: selectionRect, screens: frames) {
+                selectionRect = frame
+            }
+        case .selection:
+            if let saved = selectionBeforeFullscreen {
+                selectionRect = saved
+            }
+            selectionBeforeFullscreen = nil
+        }
+        recordingScope = scope
+        toolDock?.setRecordingScope(scope)
+        refresh()
+        refreshRecordPopover()
+    }
+
+    private func togglePopover(_ kind: DockPopover.Kind, anchor: NSView) {
+        if activePopover?.kind == kind {
+            closePopover()
+            return
+        }
+        closePopover()
+        guard let hostWindow = anchor.window else { return }
+        let popover = DockPopover(
+            kind: kind,
+            selectedShapeTag: activeTool?.rawValue,
+            selectedColorIndex: Self.palette.firstIndex(of: strokeColor) ?? 0,
+            selectedStrokeTag: strokePreset.rawValue,
+            scope: recordingScope,
+            systemAudio: recordSystemAudio,
+            microphone: recordEffectiveMicrophone,
+            micWanted: recordMicrophone,
+            micDenied: recordMicDenied,
+            target: self
+        )
+        let anchorGlobal = hostWindow.convertToScreen(anchor.convert(anchor.bounds, to: nil))
+        let size = popover.fittingSize
+        let screen = NSScreen.screens.first { $0.frame.intersects(anchorGlobal) } ?? NSScreen.main
+        let frame = DockPopoverLayout.popoverFrame(
+            anchor: anchorGlobal,
+            size: size,
+            screen: screen?.frame ?? anchorGlobal
+        )
+        place(popover, origin: frame.origin, size: frame.size)
+        activePopover = popover
+        popoverAnchorView = anchor
+        (anchor as? DockItemButton)?.isExpanded = true
+    }
+
+    private func closePopover() {
+        activePopover?.removeFromSuperview()
+        activePopover = nil
+        (popoverAnchorView as? DockItemButton)?.isExpanded = false
+        popoverAnchorView = nil
+    }
+
+    private func isPointOverPopover(_ globalPoint: CGPoint) -> Bool {
+        guard let popover = activePopover, let hostWindow = popover.window else { return false }
+        let global = popover.frame.offsetBy(dx: hostWindow.frame.minX, dy: hostWindow.frame.minY)
+        return global.contains(globalPoint)
     }
 
     private func copyOCRText(_ text: String) {
@@ -562,7 +797,8 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
         layoutChrome()
     }
 
-    @objc func ocrTapped(_ sender: NSButton) {
+    @objc func ocrTapped(_ sender: NSControl) {
+        closePopover()
         if ocrActive { exitOCR(); return }
         guard let selection = selectionRect, let mode else { return }
         commitTextInput()
@@ -636,6 +872,13 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
     // MARK: - 鼠标：选区与标注并行路由
 
     fileprivate func beginDrag(at globalPoint: CGPoint) {
+        // 弹层打开时：点弹层外关闭弹层并吞掉本次点击，点弹层背景不误触框选。
+        if activePopover != nil {
+            if !isPointOverPopover(globalPoint) {
+                closePopover()
+            }
+            return
+        }
         if ocrActive { exitOCR() }
         if !isLiveMode {
             beginAnnotateDrag(at: globalPoint)
@@ -763,7 +1006,7 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
             return
         }
         guard !dragActive else { return }
-        if isPointOverToolDock(globalPoint) {
+        if isPointOverToolDock(globalPoint) || isPointOverPopover(globalPoint) {
             applyCursor(.arrow)
             return
         }
@@ -803,8 +1046,10 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
             return .resizeUpDown
         case .left, .right:
             return .resizeLeftRight
-        case .topLeft, .topRight, .bottomLeft, .bottomRight:
-            return .crosshair
+        case .topLeft, .bottomRight:
+            return DiagonalResizeCursor.northWestSouthEast
+        case .topRight, .bottomLeft:
+            return DiagonalResizeCursor.northEastSouthWest
         }
     }
 
@@ -1025,13 +1270,16 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
 
     private func ensureToolDock() {
         guard toolDock == nil else { return }
-        toolDock = AnnotateToolDock(
+        let dock = AnnotateToolDock(
             target: self,
             selectedToolTag: activeTool?.rawValue,
             selectedColorIndex: Self.palette.firstIndex(of: strokeColor) ?? 0,
-            selectedStrokeTag: strokePreset.rawValue
+            selectedStrokeTag: strokePreset.rawValue,
+            recordingEnabled: isLiveMode
         )
-        toolDock?.updateHistoryEnabled(canUndo: !annotations.isEmpty, canRedo: !redoStack.isEmpty)
+        dock.onNeedsLayout = { [weak self] in self?.layoutChrome() }
+        dock.updateHistoryEnabled(canUndo: !annotations.isEmpty, canRedo: !redoStack.isEmpty)
+        toolDock = dock
     }
 
     private func layoutToolDock(selection: CGRect) {
@@ -1041,9 +1289,18 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
     }
 
     /// 优先选区底部外侧右对齐；底部不够则翻到顶部外侧；都不够则贴选区底部内侧。
+    /// 全屏录屏预览时改为选区内底部居中，避免贴边出屏。
     private func placeDock(_ dock: NSView, selection: CGRect, size: CGSize) {
         let width = max(size.width, 1)
         let height = max(size.height, 1)
+        if isLiveMode, recordingScope == .fullscreen {
+            place(
+                dock,
+                origin: CGPoint(x: selection.midX - width / 2, y: selection.minY + 16),
+                size: CGSize(width: width, height: height)
+            )
+            return
+        }
         let hostScreen = NSScreen.screens.first {
             $0.frame.contains(CGPoint(x: selection.midX, y: selection.midY))
         }
@@ -1145,17 +1402,22 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
             cg.restoreGState()
         }
 
-        // 加粗明黄选框
-        let ring = NSColor(srgbRed: 250 / 255, green: 204 / 255, blue: 21 / 255, alpha: 0.95)
+        // 加粗选框：全屏录屏预览时改红色，与选区模式区分
+        let isFullscreenPreview = isLiveMode && recordingScope == .fullscreen
+        let ring = isFullscreenPreview
+            ? NSColor(srgbRed: 239 / 255, green: 68 / 255, blue: 68 / 255, alpha: 0.95)
+            : NSColor(srgbRed: 250 / 255, green: 204 / 255, blue: 21 / 255, alpha: 0.95)
         ring.setStroke()
         let half = Self.selectionBorderWidth / 2
         let borderPath = NSBezierPath(rect: sel.insetBy(dx: -half, dy: -half))
         borderPath.lineWidth = Self.selectionBorderWidth
         borderPath.stroke()
 
-        // 实时模式下始终展示 8 向手柄与尺寸 HUD，随时可与标注并行调整选区
+        // 实时模式下始终展示尺寸 HUD；手柄仅选区模式展示（全屏预览无需再拖手柄）
         if isLiveMode {
-            drawHandles(around: sel)
+            if !isFullscreenPreview {
+                drawHandles(around: sel)
+            }
             drawSizeHUD(for: sel, in: bounds)
         }
     }
@@ -1362,7 +1624,10 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
     }
 
     private func drawSizeHUD(for sel: CGRect, in bounds: CGRect) {
-        let text = "\(Int(sel.width.rounded())) × \(Int(sel.height.rounded()))"
+        let isFullscreenPreview = isLiveMode && recordingScope == .fullscreen
+        let text = isFullscreenPreview
+            ? "全屏录屏预览 · R 切回选区"
+            : "\(Int(sel.width.rounded())) × \(Int(sel.height.rounded()))"
         let font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         let attributes: [NSAttributedString.Key: Any] = [
             .font: font,
@@ -1395,7 +1660,7 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
         }
         let segments: [Segment] = hasSelection
             ? [
-                Segment(text: "拖边框/内部移动 · 拖手柄缩放 · 选工具标注", isKey: false),
+                Segment(text: "选区内直接标注 · 拖边框移动 · 拖控制点缩放", isKey: false),
                 Segment(text: "⏎", isKey: true),
                 Segment(text: "完成", isKey: false),
                 Segment(text: "⎋", isKey: true),
@@ -1593,7 +1858,7 @@ final class SelectionOverlayView: NSView {
     }
 }
 
-// MARK: - 统一悬浮工具栏（图标化工具 + 色板 + 历史 + 确认）
+// MARK: - 精简悬浮工具栏（二层下拉收口：图形▾ / 颜色▾ / 录屏▾）
 
 @MainActor
 final class AnnotateToolDock: NSStackView {
@@ -1608,14 +1873,27 @@ final class AnnotateToolDock: NSStackView {
         case stage = 3
     }
 
-    private var toolButtons: [NSButton] = []
-    private var colorButtons: [NSButton] = []
-    private var strokeButtons: [NSButton] = []
-    private var ocrButton: NSButton?
+    static let brandYellow = NSColor(srgbRed: 250 / 255, green: 204 / 255, blue: 21 / 255, alpha: 1)
+    static let darkInk = NSColor(srgbRed: 24 / 255, green: 24 / 255, blue: 27 / 255, alpha: 1)
+    static let recordRed = NSColor(srgbRed: 239 / 255, green: 68 / 255, blue: 68 / 255, alpha: 1)
+    static let popoverBackground = NSColor(srgbRed: 29 / 255, green: 32 / 255, blue: 41 / 255, alpha: 1)
+
+    /// dock 内容尺寸变化（OCR 展开 / 临时提示）时通知 controller 重新落位。
+    var onNeedsLayout: (() -> Void)?
+
+    private var shapeButton: DockItemButton?
+    private var textButton: DockItemButton?
+    private var mosaicButton: DockItemButton?
+    private var styleButton: DockItemButton?
+    private var recordButton: DockItemButton?
+    private var ocrButton: DockItemButton?
+    private var undoButton: DockItemButton?
+    private var redoButton: DockItemButton?
     private var copyAllButton: NSButton?
     private var ocrStatus: NSTextField?
-    private var undoButton: NSButton?
-    private var redoButton: NSButton?
+    private var transientStatus: NSTextField?
+    private var transientGeneration = 0
+    private var lastShapeTag = 2
 
     override func resetCursorRects() {
         addCursorRect(bounds, cursor: .arrow)
@@ -1625,118 +1903,177 @@ final class AnnotateToolDock: NSStackView {
         NSCursor.arrow.set()
     }
 
-    private static let buttonHeight: CGFloat = 26
-    private static let brandYellow = NSColor(srgbRed: 250 / 255, green: 204 / 255, blue: 21 / 255, alpha: 1)
-    private static let darkInk = NSColor(srgbRed: 24 / 255, green: 24 / 255, blue: 27 / 255, alpha: 1)
-
-    private final class DockButton: NSButton {
-        // AppKit 的符号对齐内缩因图标而异，工具栏按按钮可见外框布局。
-        override var alignmentRectInsets: NSEdgeInsets { NSEdgeInsets() }
-    }
-
     init(
         target: SelectionOverlayController,
         selectedToolTag: Int?,
         selectedColorIndex: Int,
-        selectedStrokeTag: Int
+        selectedStrokeTag: Int,
+        recordingEnabled: Bool
     ) {
         super.init(frame: .zero)
         orientation = .horizontal
         alignment = .centerY
-        spacing = 4
-        edgeInsets = NSEdgeInsets(top: 5, left: 8, bottom: 5, right: 8)
+        spacing = 3
+        edgeInsets = NSEdgeInsets(top: 5, left: 7, bottom: 5, right: 7)
         wantsLayer = true
-        layer?.backgroundColor = NSColor(srgbRed: 20 / 255, green: 22 / 255, blue: 27 / 255, alpha: 0.92).cgColor
+        layer?.backgroundColor = NSColor(srgbRed: 22 / 255, green: 24 / 255, blue: 31 / 255, alpha: 0.96).cgColor
         layer?.cornerRadius = 11
-        layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
+        layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
         layer?.borderWidth = 0.5
         layer?.masksToBounds = false
         layer?.shadowColor = NSColor.black.cgColor
-        layer?.shadowOpacity = 0.35
-        layer?.shadowRadius = 12
+        layer?.shadowOpacity = 0.4
+        layer?.shadowRadius = 14
         layer?.shadowOffset = CGSize(width: 0, height: -4)
 
-        let tools: [(symbol: String, tip: String, tag: Int)] = [
-            ("textformat", "文字标注", 1),
-            ("rectangle", "矩形框", 2),
-            ("line.diagonal", "直线", 3),
-            ("arrow.up.right", "箭头", 4),
-            ("checkerboard.rectangle", "打码", 5),
+        if let selectedToolTag, [2, 3, 4].contains(selectedToolTag) {
+            lastShapeTag = selectedToolTag
+        }
+
+        // 1. 图形▾（矩形/箭头/直线收口）
+        let shape = DockItemButton(
+            icon: .symbol(Self.shapeSymbol(forTag: lastShapeTag)),
+            toolTip: "图形标注（矩形 / 箭头 / 直线）",
+            showsCaret: true,
+            target: target,
+            action: #selector(SelectionOverlayController.shapeCaretTapped(_:))
+        )
+        shapeButton = shape
+        addArrangedSubview(shape)
+
+        // 2. 文字 / 3. 打码（高频直达）
+        let text = DockItemButton(
+            icon: .symbol("textformat"),
+            toolTip: "文字标注",
+            target: target,
+            action: #selector(SelectionOverlayController.toolButtonTapped(_:))
+        )
+        text.tag = 1
+        textButton = text
+        addArrangedSubview(text)
+
+        let mosaic = DockItemButton(
+            icon: .symbol("checkerboard.rectangle"),
+            toolTip: "打码遮挡",
+            target: target,
+            action: #selector(SelectionOverlayController.toolButtonTapped(_:))
+        )
+        mosaic.tag = 5
+        mosaicButton = mosaic
+        addArrangedSubview(mosaic)
+
+        // 4. 颜色/粗细▾（当前颜色圆点 + 下拉）
+        let color = SelectionOverlayController.palette[
+            SelectionOverlayController.palette.indices.contains(selectedColorIndex) ? selectedColorIndex : 0
         ]
-        for tool in tools {
-            let button = Self.makeToolButton(
-                symbol: tool.symbol,
-                toolTip: tool.tip,
-                tag: tool.tag,
-                selected: tool.tag == selectedToolTag,
-                target: target
-            )
-            toolButtons.append(button)
-            addArrangedSubview(button)
-        }
+        let style = DockItemButton(
+            icon: .colorDot(NSColor(srgbRed: color.r, green: color.g, blue: color.b, alpha: color.a)),
+            toolTip: "颜色与粗细",
+            showsCaret: true,
+            target: target,
+            action: #selector(SelectionOverlayController.styleCaretTapped(_:))
+        )
+        styleButton = style
+        addArrangedSubview(style)
 
-        appendSeparator(after: toolButtons.last)
+        appendSeparator()
 
-        for (index, color) in SelectionOverlayController.palette.enumerated() {
-            let button = Self.makeColorButton(
-                color: color,
-                index: index,
-                selected: index == selectedColorIndex,
-                target: target
-            )
-            colorButtons.append(button)
-            addArrangedSubview(button)
-            if index < SelectionOverlayController.palette.count - 1 {
-                setCustomSpacing(4, after: button)
-            }
-        }
-
-        appendSeparator(after: colorButtons.last)
-
-        for preset in SelectionOverlayController.StrokePreset.allCases {
-            let button = Self.makeStrokeButton(
-                title: preset.tip,
-                tag: preset.rawValue,
-                selected: preset.rawValue == selectedStrokeTag,
-                target: target
-            )
-            strokeButtons.append(button)
-            addArrangedSubview(button)
-        }
-
-        appendSeparator(after: strokeButtons.last)
-
-        let undo = Self.makeHistoryButton(
-            symbol: "arrow.uturn.backward",
-            tag: HistoryTag.undo.rawValue,
+        // 5. 撤销 / 重做
+        let undo = DockItemButton(
+            icon: .symbol("arrow.uturn.backward"),
             toolTip: "撤销 ⌘Z",
-            target: target
+            target: target,
+            action: #selector(SelectionOverlayController.historyButtonTapped(_:))
         )
-        let redo = Self.makeHistoryButton(
-            symbol: "arrow.uturn.forward",
-            tag: HistoryTag.redo.rawValue,
+        undo.tag = HistoryTag.undo.rawValue
+        let redo = DockItemButton(
+            icon: .symbol("arrow.uturn.forward"),
             toolTip: "重做 ⇧⌘Z",
-            target: target
+            target: target,
+            action: #selector(SelectionOverlayController.historyButtonTapped(_:))
         )
+        redo.tag = HistoryTag.redo.rawValue
         undoButton = undo
         redoButton = redo
         addArrangedSubview(undo)
         addArrangedSubview(redo)
 
-        appendSeparator(after: redo)
-        let ocr = Self.makeToolButton(symbol: "text.viewfinder", toolTip: "取字", tag: 0, selected: false, target: target)
-        ocr.action = #selector(SelectionOverlayController.ocrTapped(_:))
+        appendSeparator()
+
+        // 6. 能力区：取字 / 贴图 / 暂存 / 录屏▾
+        let ocr = DockItemButton(
+            icon: .symbol("text.viewfinder"),
+            toolTip: "选区取字 OCR",
+            target: target,
+            action: #selector(SelectionOverlayController.ocrTapped(_:))
+        )
         ocrButton = ocr
         addArrangedSubview(ocr)
+
+        let pin = DockItemButton(
+            icon: .symbol("pin"),
+            toolTip: "贴图并复制（一步完成，无需再点对号）",
+            target: target,
+            action: #selector(SelectionOverlayController.pinButtonTapped(_:))
+        )
+        pin.tintOverride = NSColor(srgbRed: 254 / 255, green: 240 / 255, blue: 138 / 255, alpha: 1)
+        addArrangedSubview(pin)
+
+        let stage = DockItemButton(
+            icon: .symbol("plus.square"),
+            toolTip: "加入暂存条（直接完成）",
+            target: target,
+            action: #selector(SelectionOverlayController.confirmButtonTapped(_:))
+        )
+        stage.tag = ActionTag.stage.rawValue
+        addArrangedSubview(stage)
+
+        let record = DockItemButton(
+            icon: .symbol("record.circle"),
+            toolTip: recordingEnabled ? "录屏（选区 / 快捷切全屏 F）" : "录屏（仅截图选区可用）",
+            showsCaret: true,
+            target: target,
+            action: #selector(SelectionOverlayController.recordCaretTapped(_:))
+        )
+        record.tintOverride = NSColor(srgbRed: 252 / 255, green: 165 / 255, blue: 165 / 255, alpha: 1)
+        record.isEnabled = recordingEnabled
+        record.alphaValue = recordingEnabled ? 1 : 0.38
+        recordButton = record
+        addArrangedSubview(record)
+
+        appendSeparator()
+
+        // 7. 取消 / 完成复制
+        let cancel = DockItemButton(
+            icon: .symbol("xmark"),
+            toolTip: "取消 Esc",
+            target: target,
+            action: #selector(SelectionOverlayController.confirmButtonTapped(_:))
+        )
+        cancel.tag = ActionTag.cancel.rawValue
+        addArrangedSubview(cancel)
+
+        let confirm = DockItemButton(
+            icon: .symbol("checkmark"),
+            toolTip: "完成并复制 ↩",
+            target: target,
+            action: #selector(SelectionOverlayController.confirmButtonTapped(_:))
+        )
+        confirm.tag = ActionTag.confirm.rawValue
+        confirm.isPrimary = true
+        addArrangedSubview(confirm)
+
+        // 动态区：OCR 状态与「复制全部文字」、临时提示
         let copy = DockButton(title: "复制全部文字", target: target, action: #selector(SelectionOverlayController.copyAllOCRTapped(_:)))
         copy.isBordered = false
         copy.font = .systemFont(ofSize: 11, weight: .medium)
         copy.contentTintColor = .white
-        copy.heightAnchor.constraint(equalToConstant: Self.buttonHeight).isActive = true
+        copy.heightAnchor.constraint(equalToConstant: DockItemButton.height).isActive = true
         copy.widthAnchor.constraint(equalToConstant: ceil(copy.intrinsicContentSize.width) + 14).isActive = true
         copy.isHidden = true
         copyAllButton = copy
         addArrangedSubview(copy)
+
         let status = NSTextField(labelWithString: "")
         status.font = .systemFont(ofSize: 11)
         status.textColor = .white
@@ -1744,28 +2081,14 @@ final class AnnotateToolDock: NSStackView {
         ocrStatus = status
         addArrangedSubview(status)
 
-        addArrangedSubview(Self.makeConfirmButton(
-            symbol: "plus.square",
-            title: "暂存",
-            toolTip: "暂存",
-            tag: ActionTag.stage.rawValue,
-            primary: false,
-            target: target
-        ))
-        addArrangedSubview(Self.makeConfirmButton(
-            symbol: "xmark",
-            toolTip: "取消 Esc",
-            tag: ActionTag.cancel.rawValue,
-            primary: false,
-            target: target
-        ))
-        addArrangedSubview(Self.makeConfirmButton(
-            symbol: "checkmark",
-            toolTip: "完成并复制 ↩",
-            tag: ActionTag.confirm.rawValue,
-            primary: true,
-            target: target
-        ))
+        let transient = NSTextField(labelWithString: "")
+        transient.font = .systemFont(ofSize: 11, weight: .medium)
+        transient.textColor = NSColor(srgbRed: 254 / 255, green: 240 / 255, blue: 138 / 255, alpha: 1)
+        transient.isHidden = true
+        transientStatus = transient
+        addArrangedSubview(transient)
+
+        selectTool(tag: selectedToolTag)
     }
 
     @available(*, unavailable)
@@ -1773,230 +2096,1143 @@ final class AnnotateToolDock: NSStackView {
         fatalError("AnnotateToolDock 只在代码里创建")
     }
 
+    static func shapeSymbol(forTag tag: Int) -> String {
+        switch tag {
+        case 3: return "line.diagonal"
+        case 4: return "arrow.up.right"
+        default: return "rectangle"
+        }
+    }
+
+    // MARK: 状态更新
+
     func setOCR(active: Bool, status: String?, canCopy: Bool) {
-        ocrButton?.layer?.backgroundColor = active ? Self.brandYellow.cgColor : NSColor.clear.cgColor
-        ocrButton?.contentTintColor = active ? Self.darkInk : NSColor.white.withAlphaComponent(0.84)
+        ocrButton?.isSelected = active
         copyAllButton?.isHidden = !canCopy
         ocrStatus?.stringValue = status ?? ""
         ocrStatus?.isHidden = status == nil
         invalidateIntrinsicContentSize()
+        onNeedsLayout?()
+    }
+
+    func showTransientStatus(_ text: String) {
+        transientGeneration += 1
+        let generation = transientGeneration
+        transientStatus?.stringValue = text
+        transientStatus?.isHidden = false
+        invalidateIntrinsicContentSize()
+        onNeedsLayout?()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) { [weak self] in
+            guard let self, self.transientGeneration == generation else { return }
+            self.transientStatus?.isHidden = true
+            self.invalidateIntrinsicContentSize()
+            self.onNeedsLayout?()
+        }
     }
 
     func selectTool(tag: Int?) {
-        for button in toolButtons {
-            let on = tag.map { button.tag == $0 } ?? false
-            button.layer?.backgroundColor = on ? Self.brandYellow.cgColor : NSColor.clear.cgColor
-            button.contentTintColor = on ? Self.darkInk : NSColor.white.withAlphaComponent(0.84)
+        if let tag, [2, 3, 4].contains(tag) {
+            lastShapeTag = tag
+            shapeButton?.icon = .symbol(Self.shapeSymbol(forTag: tag))
         }
+        shapeButton?.isSelected = tag.map { [2, 3, 4].contains($0) } ?? false
+        textButton?.isSelected = tag == 1
+        mosaicButton?.isSelected = tag == 5
     }
 
     func selectColor(index: Int) {
-        for (i, button) in colorButtons.enumerated() {
-            let on = i == index
-            button.layer?.borderWidth = on ? 2.0 : 0
-            button.layer?.borderColor = on ? NSColor.white.cgColor : NSColor.clear.cgColor
-        }
+        guard SelectionOverlayController.palette.indices.contains(index) else { return }
+        let color = SelectionOverlayController.palette[index]
+        styleButton?.icon = .colorDot(NSColor(srgbRed: color.r, green: color.g, blue: color.b, alpha: color.a))
     }
 
     func selectStroke(tag: Int) {
-        for button in strokeButtons {
-            let on = button.tag == tag
-            button.layer?.backgroundColor = on ? Self.brandYellow.cgColor : NSColor.clear.cgColor
-            button.contentTintColor = on ? Self.darkInk : NSColor.white.withAlphaComponent(0.84)
-        }
+        // 粗细只影响弹层选中态；主栏无独立控件。
+    }
+
+    func setRecordingScope(_ scope: RecordingScope) {
+        recordButton?.dangerActive = scope == .fullscreen
     }
 
     func updateHistoryEnabled(canUndo: Bool, canRedo: Bool) {
         undoButton?.isEnabled = canUndo
         redoButton?.isEnabled = canRedo
-        undoButton?.alphaValue = canUndo ? 1.0 : 0.38
-        redoButton?.alphaValue = canRedo ? 1.0 : 0.38
+        undoButton?.alphaValue = canUndo ? 1 : 0.38
+        redoButton?.alphaValue = canRedo ? 1 : 0.38
     }
 
-    private static func makeToolButton(
-        symbol: String,
-        toolTip: String,
-        tag: Int,
-        selected: Bool,
-        target: SelectionOverlayController
-    ) -> NSButton {
-        let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: toolTip)?
-            .withSymbolConfiguration(config)
-        let button = DockButton(
-            image: image ?? NSImage(),
-            target: target,
-            action: #selector(SelectionOverlayController.toolButtonTapped(_:))
-        )
-        button.tag = tag
-        button.toolTip = toolTip
-        button.isBordered = false
-        button.imagePosition = .imageOnly
-        button.contentTintColor = selected ? darkInk : NSColor.white.withAlphaComponent(0.84)
-        button.wantsLayer = true
-        button.layer?.cornerRadius = 6
-        button.layer?.masksToBounds = true
-        button.layer?.backgroundColor = selected ? brandYellow.cgColor : NSColor.clear.cgColor
-        button.heightAnchor.constraint(equalToConstant: buttonHeight).isActive = true
-        button.widthAnchor.constraint(equalTo: button.heightAnchor).isActive = true
-        return button
+    // MARK: 弹层选项控件工厂（DockPopover 复用）
+
+    /// 对齐零内缩的 NSButton，弹层内选项使用。
+    final class DockButton: NSButton {
+        override var alignmentRectInsets: NSEdgeInsets { NSEdgeInsets() }
     }
 
-    private static func makeStrokeButton(
+    static func makePopoverTitle(_ text: String) -> NSTextField {
+        let label = NSTextField(labelWithString: text)
+        label.font = .systemFont(ofSize: 10.5, weight: .semibold)
+        label.textColor = NSColor.white.withAlphaComponent(0.56)
+        return label
+    }
+
+    static func makeShapeOption(
+        toolTag: Int,
         title: String,
-        tag: Int,
         selected: Bool,
         target: SelectionOverlayController
-    ) -> NSButton {
-        let button = DockButton(
+    ) -> NSView {
+        let option = PopoverShapeOptionButton(
+            symbolName: shapeSymbol(forTag: toolTag),
             title: title,
+            selected: selected,
             target: target,
-            action: #selector(SelectionOverlayController.strokePresetTapped(_:))
+            action: #selector(SelectionOverlayController.shapeOptionTapped(_:))
         )
-        button.tag = tag
-        button.toolTip = "粗细：\(title)（线条/马赛克块）"
-        button.isBordered = false
-        button.font = .systemFont(ofSize: 11, weight: .medium)
-        button.contentTintColor = selected ? darkInk : NSColor.white.withAlphaComponent(0.84)
-        button.wantsLayer = true
-        button.layer?.cornerRadius = 6
-        button.layer?.masksToBounds = true
-        button.layer?.backgroundColor = selected ? brandYellow.cgColor : NSColor.clear.cgColor
-        button.heightAnchor.constraint(equalToConstant: buttonHeight).isActive = true
-        button.widthAnchor.constraint(greaterThanOrEqualToConstant: buttonHeight).isActive = true
-        return button
+        option.tag = toolTag
+        return option
     }
 
     private final class SwatchFillView: NSView {
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
     }
 
-    private static func makeColorButton(
+    static func makeSwatchButton(
         color: AnnotationColor,
         index: Int,
         selected: Bool,
         target: SelectionOverlayController
     ) -> NSButton {
-        let button = DockButton(
-            title: "",
-            target: target,
-            action: #selector(SelectionOverlayController.colorSwatchTapped(_:))
-        )
+        let button = DockButton(title: "", target: target, action: #selector(SelectionOverlayController.colorSwatchTapped(_:)))
         button.tag = index
         button.isBordered = false
         button.wantsLayer = true
-        button.layer?.cornerRadius = buttonHeight / 2
+        button.layer?.cornerRadius = 12
         button.layer?.masksToBounds = true
         button.layer?.backgroundColor = NSColor.clear.cgColor
-        button.layer?.borderWidth = selected ? 2.0 : 0
+        button.layer?.borderWidth = selected ? 2 : 0
         button.layer?.borderColor = selected ? NSColor.white.cgColor : NSColor.clear.cgColor
-        button.translatesAutoresizingMaskIntoConstraints = false
-        button.heightAnchor.constraint(equalToConstant: buttonHeight).isActive = true
-        button.widthAnchor.constraint(equalTo: button.heightAnchor).isActive = true
+        button.heightAnchor.constraint(equalToConstant: 24).isActive = true
+        button.widthAnchor.constraint(equalToConstant: 24).isActive = true
 
         let swatch = SwatchFillView()
         swatch.wantsLayer = true
-        swatch.layer?.cornerRadius = 6
+        swatch.layer?.cornerRadius = 7.5
         swatch.layer?.masksToBounds = true
-        swatch.layer?.backgroundColor = NSColor(
-            srgbRed: color.r, green: color.g, blue: color.b, alpha: color.a
-        ).cgColor
+        swatch.layer?.backgroundColor = NSColor(srgbRed: color.r, green: color.g, blue: color.b, alpha: color.a).cgColor
         swatch.layer?.borderWidth = 0.75
-        swatch.layer?.borderColor = NSColor.white.withAlphaComponent(0.28).cgColor
+        swatch.layer?.borderColor = NSColor.black.withAlphaComponent(0.25).cgColor
         swatch.translatesAutoresizingMaskIntoConstraints = false
         button.addSubview(swatch)
         NSLayoutConstraint.activate([
-            swatch.widthAnchor.constraint(equalToConstant: 12),
-            swatch.heightAnchor.constraint(equalToConstant: 12),
+            swatch.widthAnchor.constraint(equalToConstant: 15),
+            swatch.heightAnchor.constraint(equalToConstant: 15),
             swatch.centerXAnchor.constraint(equalTo: button.centerXAnchor),
             swatch.centerYAnchor.constraint(equalTo: button.centerYAnchor),
         ])
         return button
     }
 
-    private static func makeHistoryButton(
-        symbol: String,
-        tag: Int,
-        toolTip: String,
+    static func makeStrokeOption(
+        preset: SelectionOverlayController.StrokePreset,
+        selected: Bool,
         target: SelectionOverlayController
-    ) -> NSButton {
-        let config = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .medium)
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: toolTip)?
-            .withSymbolConfiguration(config)
-        let button = DockButton(
-            image: image ?? NSImage(),
+    ) -> PopoverStrokeOptionButton {
+        let dotDiameter: CGFloat = {
+            switch preset {
+            case .fine: return 4
+            case .medium: return 6
+            case .thick: return 8.5
+            }
+        }()
+        let option = PopoverStrokeOptionButton(
+            title: preset.tip,
+            dotDiameter: dotDiameter,
+            selected: selected,
             target: target,
-            action: #selector(SelectionOverlayController.historyButtonTapped(_:))
+            action: #selector(SelectionOverlayController.strokePresetTapped(_:))
         )
-        button.tag = tag
-        button.toolTip = toolTip
-        button.isBordered = false
-        button.imagePosition = .imageOnly
-        button.contentTintColor = .white
-        button.wantsLayer = true
-        button.layer?.cornerRadius = 6
-        button.layer?.masksToBounds = true
-        button.heightAnchor.constraint(equalToConstant: buttonHeight).isActive = true
-        button.widthAnchor.constraint(equalTo: button.heightAnchor).isActive = true
-        return button
+        option.tag = preset.rawValue
+        option.toolTip = "粗细：\(preset.tip)（线条/马赛克块）"
+        return option
     }
 
-    private static func makeConfirmButton(
-        symbol: String,
-        title: String? = nil,
-        toolTip: String,
-        tag: Int,
-        primary: Bool,
+    static func makeRecordOption(
+        scope: RecordingScope,
+        selected: Bool,
         target: SelectionOverlayController
-    ) -> NSButton {
-        let config = NSImage.SymbolConfiguration(pointSize: primary ? 14 : 11.5, weight: .semibold)
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: toolTip)?
-            .withSymbolConfiguration(config)
-        let button = DockButton(
-            image: image ?? NSImage(),
+    ) -> NSView {
+        let title = scope == .selection ? "录制当前选区" : "切换为全屏录屏"
+        let keyChip = scope == .selection ? "R" : "F"
+        let symbol = scope == .selection ? "rectangle.dashed" : "arrow.up.left.and.arrow.down.right"
+        let option = PopoverRecordOptionButton(
+            symbolName: symbol,
+            title: title,
+            keyChip: keyChip,
+            selected: selected,
             target: target,
-            action: #selector(SelectionOverlayController.confirmButtonTapped(_:))
+            action: #selector(SelectionOverlayController.recordScopeTapped(_:))
         )
-        button.tag = tag
-        button.toolTip = toolTip
-        button.isBordered = false
-        button.imagePosition = .imageOnly
-        button.contentTintColor = primary ? darkInk : NSColor.white.withAlphaComponent(0.86)
-        button.wantsLayer = true
-        button.layer?.cornerRadius = 6
-        button.layer?.masksToBounds = true
-        button.layer?.backgroundColor = primary
-            ? brandYellow.cgColor
-            : NSColor.white.withAlphaComponent(0.10).cgColor
-        button.heightAnchor.constraint(equalToConstant: buttonHeight).isActive = true
-        button.setButtonType(.momentaryChange)
-        if let title {
-            button.title = title
-            button.font = .systemFont(ofSize: 11, weight: .medium)
-            button.imagePosition = .imageLeading
-            button.imageHugsTitle = true
-            button.widthAnchor.constraint(equalToConstant: ceil(button.intrinsicContentSize.width) + 14).isActive = true
-        } else {
-            button.widthAnchor.constraint(equalTo: button.heightAnchor).isActive = true
-        }
-        return button
+        option.tag = scope == .fullscreen ? 1 : 0
+        return option
     }
 
-    private func appendSeparator(after prev: NSView?) {
-        if let prev {
-            setCustomSpacing(8, after: prev)
-        }
-        let separator = Self.makeSeparator()
-        addArrangedSubview(separator)
-        setCustomSpacing(8, after: separator)
+    static func makeRecordStartButton(scope: RecordingScope, target: SelectionOverlayController) -> NSView {
+        let title = scope == .fullscreen ? "开始全屏录屏" : "开始录制当前选区"
+        return PopoverRecordStartButton(
+            title: title,
+            target: target,
+            action: #selector(SelectionOverlayController.recordStartTapped(_:))
+        )
     }
 
-    private static func makeSeparator() -> NSView {
+    /// 弹层内的水平分隔线（与工具栏分隔符同一视觉语言）。
+    static func makePopoverDivider() -> NSView {
         let separator = NSView()
         separator.wantsLayer = true
-        separator.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.14).cgColor
-        separator.widthAnchor.constraint(equalToConstant: 1).isActive = true
-        separator.heightAnchor.constraint(equalToConstant: 14).isActive = true
+        separator.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.11).cgColor
+        separator.heightAnchor.constraint(equalToConstant: 1).isActive = true
+        separator.widthAnchor.constraint(equalToConstant: 206).isActive = true
         return separator
+    }
+
+    private func appendSeparator() {
+        let separator = NSView()
+        separator.wantsLayer = true
+        separator.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.16).cgColor
+        separator.widthAnchor.constraint(equalToConstant: 1).isActive = true
+        separator.heightAnchor.constraint(equalToConstant: 16).isActive = true
+        addArrangedSubview(separator)
+    }
+}
+
+// MARK: - 自绘工具栏按钮（图标 / 颜色圆点 / 小三角同一垂直中轴）
+
+/// 不依赖 NSButton 的 baseline 与 alignmentRectInsets：
+/// 1. SF Symbol 使用原生矢量配色（paletteColors）按 1:1 原始点尺寸绘制，不做非整数拉伸，杜绝发虚与大小不一；
+/// 2. 首次探测每个符号的真实非透明像素包围盒（ink center），精确修正垂直/水平视觉偏移并吸附像素网格；
+/// 3. 颜色圆点、主图标与下拉小三角严格对齐在同一垂直中轴（bounds.midY）。
+final class DockItemButton: NSControl {
+    enum Icon {
+        case symbol(String)
+        case colorDot(NSColor)
+    }
+
+    var icon: Icon {
+        didSet { needsDisplay = true }
+    }
+    var showsCaret: Bool {
+        didSet { needsDisplay = true }
+    }
+    var isSelected = false {
+        didSet { needsDisplay = true }
+    }
+    var isPrimary = false {
+        didSet { needsDisplay = true }
+    }
+    var isExpanded = false {
+        didSet { needsDisplay = true }
+    }
+    var dangerActive = false {
+        didSet { needsDisplay = true }
+    }
+    var tintOverride: NSColor? {
+        didSet { needsDisplay = true }
+    }
+
+    private var hovered = false
+    private var pressed = false
+
+    static let height: CGFloat = 26
+    private static let slot: CGFloat = 15
+    private static let caretWidth: CGFloat = 7
+    private static let caretGap: CGFloat = 3
+    private static let padH: CGFloat = 6
+
+    /// 缓存每个 SF Symbol 的视觉中心偏移（相对 image.size 几何中心），保证所有图标严格垂直/水平视觉居中。
+    private static var symbolCenterOffsetCache: [String: CGVector] = [:]
+
+    init(icon: Icon, toolTip: String, showsCaret: Bool = false, target: AnyObject?, action: Selector?) {
+        self.icon = icon
+        self.showsCaret = showsCaret
+        super.init(frame: .zero)
+        self.toolTip = toolTip
+        self.target = target
+        self.action = action
+        heightAnchor.constraint(equalToConstant: Self.height).isActive = true
+        widthAnchor.constraint(equalToConstant: Self.width(showsCaret: showsCaret)).isActive = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("DockItemButton 只在代码里创建")
+    }
+
+    private static func width(showsCaret: Bool) -> CGFloat {
+        showsCaret ? (padH * 2 + slot + caretGap + caretWidth) : (padH * 2 + slot)
+    }
+
+    override var acceptsFirstResponder: Bool { false }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .arrow)
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        NSCursor.arrow.set()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas { removeTrackingArea(area) }
+        addTrackingArea(NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        ))
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        hovered = true
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hovered = false
+        pressed = false
+        needsDisplay = true
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        pressed = true
+        needsDisplay = true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let wasPressed = pressed
+        pressed = false
+        needsDisplay = true
+        guard wasPressed, isEnabled, bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
+        sendAction(action, to: target)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let bounds = self.bounds
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        func snap(_ value: CGFloat) -> CGFloat { (value * scale).rounded() / scale }
+
+        let background: NSColor? = {
+            if dangerActive { return AnnotateToolDock.recordRed }
+            if isSelected || isPrimary { return AnnotateToolDock.brandYellow }
+            if pressed { return NSColor.white.withAlphaComponent(0.20) }
+            if hovered { return NSColor.white.withAlphaComponent(0.14) }
+            return nil
+        }()
+        if let background {
+            background.setFill()
+            NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
+        }
+
+        let tint: NSColor = {
+            if dangerActive { return .white }
+            if isSelected || isPrimary { return AnnotateToolDock.darkInk }
+            return tintOverride ?? NSColor.white.withAlphaComponent(0.88)
+        }()
+
+        let slotCenterX = showsCaret ? (Self.padH + Self.slot / 2) : bounds.midX
+        let centerY = bounds.midY
+
+        switch icon {
+        case .symbol(let name):
+            let pointSize = Self.opticalPointSize(for: name)
+            let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .medium, scale: .medium)
+                .applying(.init(paletteColors: [tint]))
+            if let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+                .withSymbolConfiguration(config) {
+                let offset = Self.opticalCenterOffset(for: name, pointSize: pointSize, base: image)
+                let size = image.size
+                // 按 1:1 原始点尺寸绘制并吸附到屏幕物理像素网格，既锐利又不破坏符号统一字重。
+                let drawRect = CGRect(
+                    x: snap(slotCenterX - size.width / 2 - offset.dx),
+                    y: snap(centerY - size.height / 2 - offset.dy),
+                    width: size.width,
+                    height: size.height
+                )
+                image.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1)
+            }
+        case .colorDot(let color):
+            let diameter: CGFloat = 13
+            let dotRect = CGRect(
+                x: snap(slotCenterX - diameter / 2),
+                y: snap(centerY - diameter / 2),
+                width: diameter,
+                height: diameter
+            )
+            color.setFill()
+            NSBezierPath(ovalIn: dotRect).fill()
+            NSColor.white.withAlphaComponent(0.92).setStroke()
+            let ring = NSBezierPath(ovalIn: dotRect.insetBy(dx: 0.75, dy: 0.75))
+            ring.lineWidth = 1.5
+            ring.stroke()
+        }
+
+        if showsCaret {
+            let caretCenterX = Self.padH + Self.slot + Self.caretGap + Self.caretWidth / 2
+            let caretName = isExpanded ? "chevron.up" : "chevron.down"
+            let caretPointSize: CGFloat = 7.5
+            let caretColor = tint.withAlphaComponent(isExpanded ? 1 : 0.80)
+            let caretConfig = NSImage.SymbolConfiguration(pointSize: caretPointSize, weight: .bold, scale: .small)
+                .applying(.init(paletteColors: [caretColor]))
+            if let caretImage = NSImage(systemSymbolName: caretName, accessibilityDescription: nil)?
+                .withSymbolConfiguration(caretConfig) {
+                let offset = Self.opticalCenterOffset(for: caretName, pointSize: caretPointSize, base: caretImage)
+                // 朝下的 V 形视觉重心偏下，微提 0.5pt 与左侧图标达到视觉等高对齐。
+                let opticalBiasY: CGFloat = isExpanded ? -0.25 : 0.5
+                let size = caretImage.size
+                let caretRect = CGRect(
+                    x: snap(caretCenterX - size.width / 2 - offset.dx),
+                    y: snap(centerY - size.height / 2 - offset.dy + opticalBiasY),
+                    width: size.width,
+                    height: size.height
+                )
+                caretImage.draw(in: caretRect, from: .zero, operation: .sourceOver, fraction: 1)
+            }
+        }
+    }
+
+    /// 按真实 ink 包围盒校准每个 SF Symbol 的光学字号，让整排图标高度/视觉体量统一落在 ~12–13.5pt。
+    private static func opticalPointSize(for symbolName: String) -> CGFloat {
+        switch symbolName {
+        case "rectangle", "checkerboard.rectangle": return 12.5
+        case "textformat": return 13.5
+        case "plus.square": return 13.5
+        case "pin": return 11.5
+        case "record.circle": return 12.5
+        case "xmark", "checkmark": return 13
+        case "line.diagonal", "arrow.up.right": return 12.5
+        default: return 13
+        }
+    }
+
+    /// 探测 SF Symbol 在离屏位图中的真实可见像素包围盒，返回其中心相对 `image.size` 中心的偏移量（AppKit 坐标系，y 向上）。
+    static func opticalCenterOffset(for name: String, pointSize: CGFloat, base: NSImage) -> CGVector {
+        let key = "\(name)@\(pointSize)"
+        if let cached = symbolCenterOffsetCache[key] { return cached }
+
+        let size = base.size
+        let scale: CGFloat = 2
+        let w = max(1, Int(ceil(size.width * scale)))
+        let h = max(1, Int(ceil(size.height * scale)))
+        guard let ctx = CGContext(
+            data: nil,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ), let data = ctx.data else {
+            return .zero
+        }
+
+        let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: false)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = nsCtx
+        ctx.scaleBy(x: scale, y: scale)
+        base.draw(in: CGRect(origin: .zero, size: size), from: .zero, operation: .sourceOver, fraction: 1)
+        NSGraphicsContext.restoreGraphicsState()
+
+        let bytes = data.bindMemory(to: UInt8.self, capacity: w * h * 4)
+        var minX = w, maxX = -1, minY = h, maxY = -1
+        for y in 0..<h {
+            for x in 0..<w {
+                if bytes[(y * w + x) * 4 + 3] > 16 {
+                    if x < minX { minX = x }
+                    if x > maxX { maxX = x }
+                    if y < minY { minY = y }
+                    if y > maxY { maxY = y }
+                }
+            }
+        }
+        guard maxX >= minX, maxY >= minY else {
+            symbolCenterOffsetCache[key] = .zero
+            return .zero
+        }
+        // CGBitmapContext 内存行 y=0 是顶部（maxY in AppKit）；转换为 AppKit y 向上坐标。
+        let inkMidX = (CGFloat(minX + maxX + 1) / 2) / scale
+        let inkMidY = size.height - (CGFloat(minY + maxY + 1) / 2) / scale
+        let offset = CGVector(dx: inkMidX - size.width / 2, dy: inkMidY - size.height / 2)
+        symbolCenterOffsetCache[key] = offset
+        return offset
+    }
+}
+
+// MARK: - 工具栏二层弹层
+
+/// 图形 / 颜色粗细 / 录屏范围的二层弹层：不透明暗色背景 + 细描边，
+/// 落位由 DockPopoverLayout 计算（靠近屏幕底部时自动向上展开）。
+final class DockPopover: NSView {
+    enum Kind {
+        case shape
+        case style
+        case record
+    }
+
+    let kind: Kind
+
+    private var swatchButtons: [NSButton] = []
+    private var strokeButtons: [PopoverStrokeOptionButton] = []
+    /// 录屏弹层的可刷新控件引用（音频开关变化时保持弹层打开并就地更新）。
+    private var scopeButtons: [PopoverRecordOptionButton] = []
+    private var audioRows: [PopoverAudioToggleRow] = []
+    private var micWarningRow: PopoverMicWarningRow?
+    private var audioSummaryRow: PopoverAudioSummaryRow?
+    private var recordStartButton: PopoverRecordStartButton?
+    private var recordStack: NSStackView?
+
+    init(
+        kind: Kind,
+        selectedShapeTag: Int?,
+        selectedColorIndex: Int,
+        selectedStrokeTag: Int,
+        scope: RecordingScope,
+        systemAudio: Bool = false,
+        microphone: Bool = false,
+        micWanted: Bool = false,
+        micDenied: Bool = false,
+        target: SelectionOverlayController
+    ) {
+        self.kind = kind
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.backgroundColor = AnnotateToolDock.popoverBackground.cgColor
+        layer?.cornerRadius = 11
+        layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+        layer?.borderWidth = 1
+        layer?.masksToBounds = false
+        layer?.shadowColor = NSColor.black.cgColor
+        layer?.shadowOpacity = 0.55
+        layer?.shadowRadius = 20
+        layer?.shadowOffset = CGSize(width: 0, height: -8)
+
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 7
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: topAnchor, constant: 9),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -9),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 9),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -9),
+        ])
+
+        switch kind {
+        case .shape:
+            stack.addArrangedSubview(AnnotateToolDock.makePopoverTitle("图形标注"))
+            let row = NSStackView()
+            row.orientation = .horizontal
+            row.spacing = 5
+            for tool in [2, 4, 3] { // 矩形 / 箭头 / 直线
+                let title = tool == 2 ? "矩形" : tool == 4 ? "箭头" : "直线"
+                row.addArrangedSubview(AnnotateToolDock.makeShapeOption(
+                    toolTag: tool,
+                    title: title,
+                    selected: selectedShapeTag == tool,
+                    target: target
+                ))
+            }
+            stack.addArrangedSubview(row)
+
+        case .style:
+            stack.addArrangedSubview(AnnotateToolDock.makePopoverTitle("颜色"))
+            let swatchRow = NSStackView()
+            swatchRow.orientation = .horizontal
+            swatchRow.spacing = 8
+            for (index, color) in SelectionOverlayController.palette.enumerated() {
+                let button = AnnotateToolDock.makeSwatchButton(
+                    color: color,
+                    index: index,
+                    selected: index == selectedColorIndex,
+                    target: target
+                )
+                swatchButtons.append(button)
+                swatchRow.addArrangedSubview(button)
+            }
+            stack.addArrangedSubview(swatchRow)
+            stack.addArrangedSubview(AnnotateToolDock.makePopoverTitle("线条 / 马赛克粗细"))
+            let strokeRow = NSStackView()
+            strokeRow.orientation = .horizontal
+            strokeRow.spacing = 5
+            for preset in SelectionOverlayController.StrokePreset.allCases {
+                let button = AnnotateToolDock.makeStrokeOption(
+                    preset: preset,
+                    selected: preset.rawValue == selectedStrokeTag,
+                    target: target
+                )
+                strokeButtons.append(button)
+                strokeRow.addArrangedSubview(button)
+            }
+            stack.addArrangedSubview(strokeRow)
+
+        case .record:
+            recordStack = stack
+            stack.addArrangedSubview(AnnotateToolDock.makePopoverTitle("录制范围"))
+            let selectionOption = AnnotateToolDock.makeRecordOption(
+                scope: .selection,
+                selected: scope == .selection,
+                target: target
+            )
+            let fullscreenOption = AnnotateToolDock.makeRecordOption(
+                scope: .fullscreen,
+                selected: scope == .fullscreen,
+                target: target
+            )
+            scopeButtons = [selectionOption, fullscreenOption].compactMap { $0 as? PopoverRecordOptionButton }
+            stack.addArrangedSubview(selectionOption)
+            stack.addArrangedSubview(fullscreenOption)
+            stack.addArrangedSubview(AnnotateToolDock.makePopoverDivider())
+
+            stack.addArrangedSubview(AnnotateToolDock.makePopoverTitle("音频（记住上次选择）"))
+            let sysRow = PopoverAudioToggleRow(
+                symbolName: "speaker.wave.2",
+                name: "系统声音",
+                desc: "应用播放与提示音",
+                on: systemAudio,
+                tag: 0,
+                target: target,
+                action: #selector(SelectionOverlayController.recordAudioTapped(_:))
+            )
+            let micRow = PopoverAudioToggleRow(
+                symbolName: "mic",
+                name: "麦克风",
+                desc: micDenied ? "需在系统设置授予麦克风权限" : "解说语音（默认设备）",
+                on: microphone,
+                tag: 1,
+                target: target,
+                action: #selector(SelectionOverlayController.recordAudioTapped(_:))
+            )
+            audioRows = [sysRow, micRow]
+            stack.addArrangedSubview(sysRow)
+            stack.addArrangedSubview(micRow)
+
+            let warning = PopoverMicWarningRow(
+                target: target,
+                action: #selector(SelectionOverlayController.openMicSettingsTapped(_:))
+            )
+            warning.isHidden = !(micWanted && micDenied)
+            micWarningRow = warning
+            stack.addArrangedSubview(warning)
+
+            let summary = PopoverAudioSummaryRow(system: systemAudio, microphone: microphone)
+            audioSummaryRow = summary
+            stack.addArrangedSubview(summary)
+
+            let start = AnnotateToolDock.makeRecordStartButton(scope: scope, target: target)
+            recordStartButton = start as? PopoverRecordStartButton
+            stack.addArrangedSubview(start)
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("DockPopover 只在代码里创建")
+    }
+
+    override var acceptsFirstResponder: Bool { false }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .arrow)
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        NSCursor.arrow.set()
+    }
+
+    /// 颜色 / 粗细选择后弹层保持打开，仅刷新选中态。
+    func refreshStyle(colorIndex: Int, strokeTag: Int) {
+        for (index, button) in swatchButtons.enumerated() {
+            button.layer?.borderWidth = index == colorIndex ? 2 : 0
+            button.layer?.borderColor = index == colorIndex ? NSColor.white.cgColor : NSColor.clear.cgColor
+        }
+        for button in strokeButtons {
+            button.isSelected = button.tag == strokeTag
+        }
+    }
+
+    /// 录屏弹层就地刷新：范围选中态、音频开关、权限提示、摘要与开始按钮文案。
+    func updateRecording(scope: RecordingScope, systemAudio: Bool, microphone: Bool, micWanted: Bool, micDenied: Bool) {
+        for button in scopeButtons {
+            button.isSelected = (button.tag == 1) == (scope == .fullscreen)
+        }
+        for row in audioRows {
+            row.isOn = row.tag == 0 ? systemAudio : microphone
+            if row.tag == 1 {
+                row.descText = micDenied ? "需在系统设置授予麦克风权限" : "解说语音（默认设备）"
+            }
+        }
+        micWarningRow?.isHidden = !(micWanted && micDenied)
+        audioSummaryRow?.system = systemAudio
+        audioSummaryRow?.microphone = microphone
+        recordStartButton?.titleText = scope == .fullscreen ? "开始全屏录屏" : "开始录制当前选区"
+        recordStack?.layoutSubtreeIfNeeded()
+    }
+}
+
+// MARK: - 弹层自绘选项控件（避免无边框 NSButton 忽略 contentTintColor 文字着色与排版偏移）
+
+class PopoverControlBase: NSControl {
+    var hovered = false { didSet { needsDisplay = true } }
+    var pressed = false { didSet { needsDisplay = true } }
+
+    override var acceptsFirstResponder: Bool { false }
+
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .arrow) }
+    override func cursorUpdate(with event: NSEvent) { NSCursor.arrow.set() }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas { removeTrackingArea(area) }
+        addTrackingArea(NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        ))
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovered = true }
+    override func mouseExited(with event: NSEvent) { hovered = false; pressed = false }
+    override func mouseDown(with event: NSEvent) { guard isEnabled else { return }; pressed = true }
+    override func mouseUp(with event: NSEvent) {
+        let wasPressed = pressed
+        pressed = false
+        guard wasPressed, isEnabled, bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
+        sendAction(action, to: target)
+    }
+
+    func snap(_ value: CGFloat) -> CGFloat {
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        return (value * scale).rounded() / scale
+    }
+
+    func drawSymbol(_ name: String, pointSize: CGFloat, tint: NSColor, center: CGPoint) {
+        let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .medium, scale: .medium)
+            .applying(.init(paletteColors: [tint]))
+        guard let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+            .withSymbolConfiguration(config) else { return }
+        let offset = DockItemButton.opticalCenterOffset(for: name, pointSize: pointSize, base: image)
+        let size = image.size
+        let rect = CGRect(
+            x: snap(center.x - size.width / 2 - offset.dx),
+            y: snap(center.y - size.height / 2 - offset.dy),
+            width: size.width,
+            height: size.height
+        )
+        image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
+    }
+}
+
+/// 图形标注选项卡片（上图下文，精准居中 + 悬停/选中态）。
+private final class PopoverShapeOptionButton: PopoverControlBase {
+    private let symbolName: String
+    private let titleText: String
+    var isSelected: Bool { didSet { needsDisplay = true } }
+
+    init(symbolName: String, title: String, selected: Bool, target: AnyObject?, action: Selector?) {
+        self.symbolName = symbolName
+        self.titleText = title
+        self.isSelected = selected
+        super.init(frame: .zero)
+        self.target = target
+        self.action = action
+        heightAnchor.constraint(equalToConstant: 48).isActive = true
+        widthAnchor.constraint(equalToConstant: 58).isActive = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let bg: NSColor = isSelected
+            ? AnnotateToolDock.brandYellow
+            : (pressed ? NSColor.white.withAlphaComponent(0.20)
+                : (hovered ? NSColor.white.withAlphaComponent(0.15) : NSColor.white.withAlphaComponent(0.07)))
+        bg.setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 7, yRadius: 7).fill()
+
+        let fg: NSColor = isSelected ? AnnotateToolDock.darkInk : NSColor.white.withAlphaComponent(0.90)
+        let pt: CGFloat = symbolName == "rectangle" ? 13 : 12.5
+        drawSymbol(symbolName, pointSize: pt, tint: fg, center: CGPoint(x: bounds.midX, y: bounds.maxY - 17))
+
+        let font = NSFont.systemFont(ofSize: 11, weight: isSelected ? .semibold : .medium)
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: fg]
+        let textSize = (titleText as NSString).size(withAttributes: attrs)
+        let textOrigin = CGPoint(x: snap(bounds.midX - textSize.width / 2), y: snap(7))
+        (titleText as NSString).draw(at: textOrigin, withAttributes: attrs)
+    }
+}
+
+/// 线宽选项按钮（左实心粗细圆点 + 右文字，严格水平垂直居中）。
+final class PopoverStrokeOptionButton: PopoverControlBase {
+    private let titleText: String
+    private let dotDiameter: CGFloat
+    var isSelected: Bool { didSet { needsDisplay = true } }
+
+    init(title: String, dotDiameter: CGFloat, selected: Bool, target: AnyObject?, action: Selector?) {
+        self.titleText = title
+        self.dotDiameter = dotDiameter
+        self.isSelected = selected
+        super.init(frame: .zero)
+        self.target = target
+        self.action = action
+        heightAnchor.constraint(equalToConstant: 26).isActive = true
+        widthAnchor.constraint(equalToConstant: 56).isActive = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let bg: NSColor = isSelected
+            ? AnnotateToolDock.brandYellow
+            : (pressed ? NSColor.white.withAlphaComponent(0.20)
+                : (hovered ? NSColor.white.withAlphaComponent(0.15) : NSColor.white.withAlphaComponent(0.08)))
+        bg.setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
+
+        let fg: NSColor = isSelected ? AnnotateToolDock.darkInk : NSColor.white.withAlphaComponent(0.90)
+        let font = NSFont.systemFont(ofSize: 11, weight: isSelected ? .semibold : .medium)
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: fg]
+        let textSize = (titleText as NSString).size(withAttributes: attrs)
+        let gap: CGFloat = 5
+        let totalWidth = dotDiameter + gap + textSize.width
+        let startX = snap(bounds.midX - totalWidth / 2)
+
+        let dotRect = CGRect(
+            x: startX,
+            y: snap(bounds.midY - dotDiameter / 2),
+            width: dotDiameter,
+            height: dotDiameter
+        )
+        fg.setFill()
+        NSBezierPath(ovalIn: dotRect).fill()
+
+        let textOrigin = CGPoint(
+            x: snap(startX + dotDiameter + gap),
+            y: snap(bounds.midY - textSize.height / 2)
+        )
+        (titleText as NSString).draw(at: textOrigin, withAttributes: attrs)
+    }
+}
+
+/// 录屏范围选项行（左图标+文案，右快捷键徽标）。
+private final class PopoverRecordOptionButton: PopoverControlBase {
+    private let symbolName: String
+    private let titleText: String
+    private let keyChip: String
+    var isSelected: Bool { didSet { needsDisplay = true } }
+
+    init(symbolName: String, title: String, keyChip: String, selected: Bool, target: AnyObject?, action: Selector?) {
+        self.symbolName = symbolName
+        self.titleText = title
+        self.keyChip = keyChip
+        self.isSelected = selected
+        super.init(frame: .zero)
+        self.target = target
+        self.action = action
+        heightAnchor.constraint(equalToConstant: 30).isActive = true
+        widthAnchor.constraint(equalToConstant: 206).isActive = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let bg: NSColor = isSelected
+            ? NSColor(srgbRed: 239 / 255, green: 68 / 255, blue: 68 / 255, alpha: 0.24)
+            : (pressed ? NSColor.white.withAlphaComponent(0.18)
+                : (hovered ? NSColor.white.withAlphaComponent(0.14) : NSColor.white.withAlphaComponent(0.06)))
+        bg.setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 7, yRadius: 7).fill()
+        if isSelected {
+            NSColor(srgbRed: 248 / 255, green: 113 / 255, blue: 113 / 255, alpha: 0.55).setStroke()
+            let ring = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 7, yRadius: 7)
+            ring.lineWidth = 1
+            ring.stroke()
+        }
+
+        let fg: NSColor = isSelected
+            ? NSColor(srgbRed: 254 / 255, green: 202 / 255, blue: 202 / 255, alpha: 1)
+            : NSColor.white.withAlphaComponent(0.92)
+        drawSymbol(symbolName, pointSize: 12, tint: fg, center: CGPoint(x: 17, y: bounds.midY))
+
+        let font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: fg]
+        let textSize = (titleText as NSString).size(withAttributes: attrs)
+        (titleText as NSString).draw(
+            at: CGPoint(x: 31, y: snap(bounds.midY - textSize.height / 2)),
+            withAttributes: attrs
+        )
+
+        let chipRect = CGRect(x: bounds.maxX - 28, y: snap(bounds.midY - 9), width: 19, height: 18)
+        NSColor.white.withAlphaComponent(0.13).setFill()
+        NSBezierPath(roundedRect: chipRect, xRadius: 4, yRadius: 4).fill()
+        let keyAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 10.5, weight: .semibold),
+            .foregroundColor: NSColor.white.withAlphaComponent(0.84),
+        ]
+        let keySize = (keyChip as NSString).size(withAttributes: keyAttrs)
+        (keyChip as NSString).draw(
+            at: CGPoint(x: snap(chipRect.midX - keySize.width / 2), y: snap(chipRect.midY - keySize.height / 2)),
+            withAttributes: keyAttrs
+        )
+    }
+}
+
+/// 音频开关行（左图标 + 名称/描述，右自绘 Switch；整行可点）。
+private final class PopoverAudioToggleRow: PopoverControlBase {
+    private let symbolName: String
+    private let nameText: String
+    var descText: String { didSet { needsDisplay = true } }
+    var isOn: Bool { didSet { needsDisplay = true } }
+
+    init(
+        symbolName: String,
+        name: String,
+        desc: String,
+        on: Bool,
+        tag: Int,
+        target: AnyObject?,
+        action: Selector?
+    ) {
+        self.symbolName = symbolName
+        self.nameText = name
+        self.descText = desc
+        self.isOn = on
+        super.init(frame: .zero)
+        self.tag = tag
+        self.target = target
+        self.action = action
+        heightAnchor.constraint(equalToConstant: 34).isActive = true
+        widthAnchor.constraint(equalToConstant: 206).isActive = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let bg: NSColor = pressed
+            ? NSColor.white.withAlphaComponent(0.16)
+            : (hovered ? NSColor.white.withAlphaComponent(0.10) : NSColor.white.withAlphaComponent(0.05))
+        bg.setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8).fill()
+
+        let iconTint = NSColor.white.withAlphaComponent(0.86)
+        drawSymbol(symbolName, pointSize: 11.5, tint: iconTint, center: CGPoint(x: 16, y: bounds.midY))
+
+        let nameFont = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        let nameAttrs: [NSAttributedString.Key: Any] = [
+            .font: nameFont, .foregroundColor: NSColor.white.withAlphaComponent(0.95),
+        ]
+        (nameText as NSString).draw(at: CGPoint(x: 30, y: snap(bounds.midY + 1)), withAttributes: nameAttrs)
+
+        let descFont = NSFont.systemFont(ofSize: 9.5, weight: .regular)
+        let descAttrs: [NSAttributedString.Key: Any] = [
+            .font: descFont, .foregroundColor: NSColor.white.withAlphaComponent(0.56),
+        ]
+        (descText as NSString).draw(at: CGPoint(x: 30, y: snap(bounds.midY - 11)), withAttributes: descAttrs)
+
+        // 自绘 Switch：32×18 胶囊 + 14 直径圆钮，开为绿色。
+        let switchSize = CGSize(width: 32, height: 18)
+        let switchRect = CGRect(
+            x: bounds.maxX - 8 - switchSize.width,
+            y: snap(bounds.midY - switchSize.height / 2),
+            width: switchSize.width,
+            height: switchSize.height
+        )
+        let track: NSColor = isOn
+            ? NSColor(srgbRed: 34 / 255, green: 197 / 255, blue: 94 / 255, alpha: 1)
+            : NSColor.white.withAlphaComponent(0.22)
+        track.setFill()
+        NSBezierPath(roundedRect: switchRect, xRadius: switchSize.height / 2, yRadius: switchSize.height / 2).fill()
+
+        let knobD: CGFloat = 14
+        let knobX = isOn ? switchRect.maxX - 2 - knobD : switchRect.minX + 2
+        NSColor.white.setFill()
+        NSBezierPath(ovalIn: CGRect(x: knobX, y: switchRect.midY - knobD / 2, width: knobD, height: knobD)).fill()
+    }
+}
+
+/// 麦克风未授权提示条（温和黄色 + 「去开启」直达系统设置）。
+private final class PopoverMicWarningRow: PopoverControlBase {
+    init(target: AnyObject?, action: Selector?) {
+        super.init(frame: .zero)
+        self.target = target
+        self.action = action
+        heightAnchor.constraint(equalToConstant: 40).isActive = true
+        widthAnchor.constraint(equalToConstant: 206).isActive = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let warnYellow = NSColor(srgbRed: 250 / 255, green: 204 / 255, blue: 21 / 255, alpha: 1)
+        warnYellow.withAlphaComponent(0.14).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 7, yRadius: 7).fill()
+        warnYellow.withAlphaComponent(0.38).setStroke()
+        let ring = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 7, yRadius: 7)
+        ring.lineWidth = 1
+        ring.stroke()
+
+        let text = "未授予麦克风权限，当前将仅录画面/系统声。"
+        let font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font, .foregroundColor: NSColor(srgbRed: 254 / 255, green: 240 / 255, blue: 138 / 255, alpha: 1),
+        ]
+        let textRect = CGRect(x: 8, y: 4, width: bounds.width - 66, height: bounds.height - 8)
+        (text as NSString).draw(in: textRect, withAttributes: attrs)
+
+        let buttonRect = CGRect(x: bounds.maxX - 52, y: snap(bounds.midY - 11), width: 44, height: 22)
+        AnnotateToolDock.brandYellow.setFill()
+        NSBezierPath(roundedRect: buttonRect, xRadius: 5, yRadius: 5).fill()
+        let buttonTitle = "去开启"
+        let buttonAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 10.5, weight: .bold),
+            .foregroundColor: AnnotateToolDock.darkInk,
+        ]
+        let titleSize = (buttonTitle as NSString).size(withAttributes: buttonAttrs)
+        (buttonTitle as NSString).draw(
+            at: CGPoint(x: snap(buttonRect.midX - titleSize.width / 2), y: snap(buttonRect.midY - titleSize.height / 2)),
+            withAttributes: buttonAttrs
+        )
+    }
+}
+
+/// 输出摘要行：左「输出：H.264 MP4」，右当前音轨摘要。
+private final class PopoverAudioSummaryRow: NSView {
+    var system: Bool { didSet { needsDisplay = true } }
+    var microphone: Bool { didSet { needsDisplay = true } }
+
+    init(system: Bool, microphone: Bool) {
+        self.system = system
+        self.microphone = microphone
+        super.init(frame: .zero)
+        heightAnchor.constraint(equalToConstant: 16).isActive = true
+        widthAnchor.constraint(equalToConstant: 206).isActive = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var acceptsFirstResponder: Bool { false }
+
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .arrow) }
+    override func cursorUpdate(with event: NSEvent) { NSCursor.arrow.set() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font, .foregroundColor: NSColor.white.withAlphaComponent(0.62),
+        ]
+        let left = "输出：H.264 MP4"
+        (left as NSString).draw(at: CGPoint(x: 2, y: 2), withAttributes: attrs)
+
+        let labels = RecordingPlanner.audioLabels(system: system, microphone: microphone)
+        let right = labels == ["静音"] ? "当前静音" : labels.joined(separator: " + ")
+        let rightSize = (right as NSString).size(withAttributes: attrs)
+        (right as NSString).draw(
+            at: CGPoint(x: bounds.maxX - 2 - rightSize.width, y: 2),
+            withAttributes: attrs
+        )
+    }
+}
+
+/// 自绘对角缩放光标（macOS 未公开对角 resize 光标），选区四角与贴图四角共用。
+public enum DiagonalResizeCursor {
+    public static let northWestSouthEast = make(northEast: false)
+    public static let northEastSouthWest = make(northEast: true)
+
+    private static func make(northEast: Bool) -> NSCursor {
+        let size = NSSize(width: 20, height: 20)
+        let image = NSImage(size: size, flipped: false) { _ in
+            func stroke(_ build: (NSBezierPath) -> Void, width: CGFloat, color: NSColor) {
+                let path = NSBezierPath()
+                build(path)
+                color.setStroke()
+                path.lineWidth = width
+                path.lineCapStyle = .round
+                path.lineJoinStyle = .round
+                path.stroke()
+            }
+            let draw: (NSBezierPath) -> Void = { path in
+                if northEast {
+                    path.move(to: NSPoint(x: 4.5, y: 4.5))
+                    path.line(to: NSPoint(x: 15.5, y: 15.5))
+                    path.move(to: NSPoint(x: 15.5, y: 9.5))
+                    path.line(to: NSPoint(x: 15.5, y: 15.5))
+                    path.line(to: NSPoint(x: 9.5, y: 15.5))
+                    path.move(to: NSPoint(x: 4.5, y: 10.5))
+                    path.line(to: NSPoint(x: 4.5, y: 4.5))
+                    path.line(to: NSPoint(x: 10.5, y: 4.5))
+                } else {
+                    path.move(to: NSPoint(x: 4.5, y: 15.5))
+                    path.line(to: NSPoint(x: 15.5, y: 4.5))
+                    path.move(to: NSPoint(x: 9.5, y: 15.5))
+                    path.line(to: NSPoint(x: 4.5, y: 15.5))
+                    path.line(to: NSPoint(x: 4.5, y: 10.5))
+                    path.move(to: NSPoint(x: 15.5, y: 9.5))
+                    path.line(to: NSPoint(x: 15.5, y: 4.5))
+                    path.line(to: NSPoint(x: 10.5, y: 4.5))
+                }
+            }
+            stroke(draw, width: 3.4, color: NSColor.black.withAlphaComponent(0.85))
+            stroke(draw, width: 1.6, color: .white)
+            return true
+        }
+        return NSCursor(image: image, hotSpot: NSPoint(x: 10, y: 10))
+    }
+}
+
+/// 红色「开始录制」主操作按钮（实底正红 + 纯白文字与圆点）。
+private final class PopoverRecordStartButton: PopoverControlBase {
+    var titleText: String { didSet { needsDisplay = true } }
+
+    init(title: String, target: AnyObject?, action: Selector?) {
+        self.titleText = title
+        super.init(frame: .zero)
+        self.target = target
+        self.action = action
+        heightAnchor.constraint(equalToConstant: 30).isActive = true
+        widthAnchor.constraint(equalToConstant: 206).isActive = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let bg = (pressed || hovered)
+            ? NSColor(srgbRed: 220 / 255, green: 38 / 255, blue: 38 / 255, alpha: 1)
+            : AnnotateToolDock.recordRed
+        bg.setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 7, yRadius: 7).fill()
+
+        let font = NSFont.systemFont(ofSize: 12, weight: .bold)
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.white]
+        let textSize = (titleText as NSString).size(withAttributes: attrs)
+        let dotD: CGFloat = 7
+        let gap: CGFloat = 6
+        let totalW = dotD + gap + textSize.width
+        let startX = snap(bounds.midX - totalW / 2)
+
+        NSColor.white.setFill()
+        NSBezierPath(ovalIn: CGRect(x: startX, y: snap(bounds.midY - dotD / 2), width: dotD, height: dotD)).fill()
+        (titleText as NSString).draw(
+            at: CGPoint(x: snap(startX + dotD + gap), y: snap(bounds.midY - textSize.height / 2)),
+            withAttributes: attrs
+        )
     }
 }

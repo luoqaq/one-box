@@ -6,6 +6,7 @@ import ToolRegistry
 
 public struct SettingsWindowView: View {
     @ObservedObject var model: AppModel
+    let onBack: () -> Void
     let onClose: () -> Void
 
     public enum Panel: String, CaseIterable, Identifiable {
@@ -38,8 +39,14 @@ public struct SettingsWindowView: View {
     @State private var panel: Panel
     @State private var showResetConfirm = false
 
-    public init(model: AppModel, initialPanel: Panel = .general, onClose: @escaping () -> Void) {
+    public init(
+        model: AppModel,
+        initialPanel: Panel = .general,
+        onBack: @escaping () -> Void,
+        onClose: @escaping () -> Void
+    ) {
         self.model = model
+        self.onBack = onBack
         self.onClose = onClose
         _panel = State(initialValue: initialPanel)
     }
@@ -104,7 +111,7 @@ public struct SettingsWindowView: View {
     }
 
     private var backToLauncherButton: some View {
-        Button(action: onClose) {
+        Button(action: onBack) {
             HStack(spacing: 6) {
                 OBIcon(.chevronLeft, size: 13, weight: 1.65)
                 Text("返回百宝袋")
@@ -126,10 +133,15 @@ public struct SettingsWindowView: View {
         VStack(spacing: 0) {
             ZStack(alignment: .leading) {
                 WindowDragRegion()
-                Text(panel.title)
-                    .font(.system(size: 16, weight: .semibold))
-                    .padding(.horizontal, 18)
-                    .allowsHitTesting(false)
+                HStack {
+                    Text(panel.title)
+                        .font(.system(size: 16, weight: .semibold))
+                        .allowsHitTesting(false)
+                    Spacer(minLength: 0)
+                        .allowsHitTesting(false)
+                    WindowCloseButton(action: onClose)
+                }
+                .padding(.horizontal, 18)
             }
             .frame(height: 48)
             .overlay(alignment: .bottom) { Divider().overlay(OB.hairline) }

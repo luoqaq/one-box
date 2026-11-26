@@ -26,11 +26,18 @@ public struct ToolWorkbenchShell<Content: View>: View {
 public struct ToolTopbar<Trailing: View>: View {
     let title: String
     let onBack: () -> Void
+    let onClose: () -> Void
     @ViewBuilder var trailing: () -> Trailing
 
-    public init(title: String, onBack: @escaping () -> Void, @ViewBuilder trailing: @escaping () -> Trailing) {
+    public init(
+        title: String,
+        onBack: @escaping () -> Void,
+        onClose: @escaping () -> Void,
+        @ViewBuilder trailing: @escaping () -> Trailing
+    ) {
         self.title = title
         self.onBack = onBack
+        self.onClose = onClose
         self.trailing = trailing
     }
 
@@ -55,6 +62,7 @@ public struct ToolTopbar<Trailing: View>: View {
                 Spacer(minLength: 0)
                     .allowsHitTesting(false)
                 trailing()
+                WindowCloseButton(action: onClose)
             }
             .padding(.horizontal, 12)
         }

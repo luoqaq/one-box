@@ -9,7 +9,9 @@ import ClipboardStore
 public struct ClipboardWorkbenchView: View {
     @ObservedObject var model: AppModel
     let onBack: () -> Void
+    let onClose: () -> Void
     let onOpenCapture: () -> Void
+    let onPinToScreen: (ClipboardRecord) -> Void
     var initialSubView: SubView = .main
 
     public enum SubView {
@@ -26,12 +28,16 @@ public struct ClipboardWorkbenchView: View {
     public init(
         model: AppModel,
         onBack: @escaping () -> Void,
+        onClose: @escaping () -> Void,
         onOpenCapture: @escaping () -> Void,
+        onPinToScreen: @escaping (ClipboardRecord) -> Void = { _ in },
         initialSubView: SubView = .main
     ) {
         self.model = model
         self.onBack = onBack
+        self.onClose = onClose
         self.onOpenCapture = onOpenCapture
+        self.onPinToScreen = onPinToScreen
         self.initialSubView = initialSubView
     }
 
@@ -100,7 +106,7 @@ public struct ClipboardWorkbenchView: View {
     // MARK: 顶栏
 
     private var topbar: some View {
-        ToolTopbar(title: "剪贴板历史", onBack: onBack) {
+        ToolTopbar(title: "剪贴板历史", onBack: onBack, onClose: onClose) {
             HStack(spacing: 10) {
                 if subView == .main {
                     InlineSearchField(text: $searchText, placeholder: "搜索文本、图片或来源应用…")
@@ -214,6 +220,11 @@ public struct ClipboardWorkbenchView: View {
                         }
                         OBButton(title: record.pinned ? "取消置顶" : "置顶", style: .secondary) {
                             togglePinned(record)
+                        }
+                        if record.kind == .image {
+                            OBButton(title: "贴到屏幕", style: .secondary) {
+                                onPinToScreen(record)
+                            }
                         }
                         OBButton(title: "复制到剪贴板", style: .primary, kbdShortcut: "⌘↩") {
                             model.clipboardService.reuse(record)

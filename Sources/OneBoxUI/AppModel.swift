@@ -15,12 +15,15 @@ public final class AppModel: ObservableObject {
     public let settings: AppSettings
     public let clipboardStore: ClipboardStore
     public let captureStore: CaptureStore
+    public let recordingStore: RecordingStore
     public let clipboardService: ClipboardHistoryService
     public let captureService: ScreenCaptureService
+    public let recordingService: ScreenRecordingService
     public let colorPickService: ColorPickService
 
     @Published public private(set) var clipboardRecords: [ClipboardRecord] = []
     @Published public private(set) var captures: [CaptureRecord] = []
+    @Published public private(set) var recordings: [RecordingRecord] = []
     @Published public var toast: String?
 
     private var toastTask: Task<Void, Never>?
@@ -31,8 +34,10 @@ public final class AppModel: ObservableObject {
         self.settings = settings
         self.clipboardStore = try ClipboardStore()
         self.captureStore = try CaptureStore()
+        self.recordingStore = try RecordingStore()
         self.clipboardService = ClipboardHistoryService(store: clipboardStore)
         self.captureService = ScreenCaptureService()
+        self.recordingService = ScreenRecordingService()
         self.colorPickService = ColorPickService()
         settings.objectWillChange
             .sink { [weak self] _ in
@@ -98,20 +103,41 @@ public final class AppModel: ObservableObject {
         }
     }
 
+    // MARK: 最近录屏
+
+    public func reloadRecordings() {
+        let store = recordingStore
+        Task { @MainActor in
+            let records = await store.records(limit: 100)
+            self.recordings = records
+        }
+    }
+
+    public func deleteRecording(_ id: UUID) {
+        let store = recordingStore
+        Task { @MainActor in
+            try? await store.delete(id: id)
+            self.reloadRecordings()
+        }
+    }
+
     public func clearAllLocalData() {
         let clipStore = clipboardStore
         let capStore = captureStore
+        let recStore = recordingStore
         Task { @MainActor in
             try? await clipStore.clear()
             try? await capStore.clear()
+            try? await recStore.clear()
             self.reloadClipboardRecords()
             self.reloadCaptures()
+            self.reloadRecordings()
             self.showToast("本地记录已清空")
         }
     }
 
     public func totalStorageBytes() async -> Int64 {
-        await clipboardStore.totalBytes() + captureStore.totalBytes()
+        await clipboardStore.totalBytes() + captureStore.totalBytes() + recordingStore.totalBytes()
     }
 
     // MARK: Toast
@@ -161,6 +187,10 @@ enum OBTimeFormat {
         dateFormatter.locale = Locale(identifier: "zh_CN")
         dateFormatter.dateFormat = "M月d日"
         return "\(dateFormatter.string(from: date)) \(time) 截图"
+    }
+
+    static func recordingTitle(_ date: Date) -> String {
+        captureTitle(date).replacingOccurrences(of: "截图", with: "录屏")
     }
 }
 

@@ -44,12 +44,16 @@ public final class ScreenCaptureService {
     // MARK: - 选区捕获
 
     /// 全屏选区：先静默全屏定格，再进入选区调整与标注并行的遮罩；对号/回车确认，叉/Esc 取消。
-    public func requestSelectionCapture(excludingWindowIDs: [CGWindowID] = []) async throws -> SelectionOutcome {
+    /// 选区内也可经「录屏▾」配置音频后直接开始短录屏（SelectionOutcome.record）。
+    public func requestSelectionCapture(
+        excludingWindowIDs: [CGWindowID] = [],
+        audioDefaults: RecordingAudioOptions = RecordingAudioOptions()
+    ) async throws -> SelectionOutcome {
         guard authorizationStatus() else {
             throw ScreenCaptureError.notAuthorized
         }
         let snapshots = try await captureFullScreenSnapshots(excludingWindowIDs: excludingWindowIDs)
-        let completion = await SelectionOverlayController.run(snapshots: snapshots) { rect in
+        let completion = await SelectionOverlayController.run(snapshots: snapshots, audioDefaults: audioDefaults) { rect in
             try Self.cropSnapshots(snapshots, globalRect: rect)
         }
         switch completion {
@@ -59,6 +63,10 @@ public final class ScreenCaptureService {
             return .selected(captured)
         case .staged(let captured):
             return .staged(captured)
+        case .pinned(let captured, let globalRect):
+            return .pinned(captured, globalRect)
+        case .record(let request):
+            return .record(request)
         case .failed(let reason):
             return .failed(reason)
         }
@@ -74,6 +82,11 @@ public final class ScreenCaptureService {
             return .selected(result)
         case .staged(let result):
             return .staged(result)
+        case .pinned(let result, let globalRect):
+            return .pinned(result, globalRect)
+        case .record:
+            // 贴图标注复用模式不提供录屏入口，防御性归并为取消。
+            return .canceled
         case .failed(let reason):
             return .failed(reason)
         }

@@ -87,9 +87,28 @@ struct ScreenCaptureTypesTests {
         switch outcome {
         case .canceled:
             break  // 预期命中
-        case .selected, .staged, .failed:
+        case .selected, .staged, .pinned, .record, .failed:
             Issue.record("不应出现截图结果")
         }
+    }
+
+    /// 录屏请求按值传递：范围、选区与双路音频开关。
+    @Test func selectionOutcomeRecordCarriesRequest() {
+        let request = RecordingRequest(
+            scope: .fullscreen,
+            selectionRect: CGRect(x: 10, y: 20, width: 300, height: 200),
+            captureSystemAudio: true,
+            captureMicrophone: false
+        )
+        let outcome: SelectionOutcome = .record(request)
+        guard case .record(let returned) = outcome else {
+            Issue.record("应为 record")
+            return
+        }
+        #expect(returned.scope == .fullscreen)
+        #expect(returned.selectionRect == CGRect(x: 10, y: 20, width: 300, height: 200))
+        #expect(returned.captureSystemAudio)
+        #expect(!returned.captureMicrophone)
     }
 
     // MARK: - CapturedImage 字段
