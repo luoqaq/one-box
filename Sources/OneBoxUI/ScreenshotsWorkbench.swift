@@ -32,6 +32,8 @@ public struct ScreenshotsWorkbenchView: View {
     @State private var searchText = ""
     @State private var selectedID: UUID?
     @State private var selectedRecordingID: UUID?
+    @State private var compressRecord: CaptureRecord?
+    @State private var gifRecord: RecordingRecord?
 
     public init(
         model: AppModel,
@@ -235,6 +237,7 @@ public struct ScreenshotsWorkbenchView: View {
                             model.deleteCapture(record.id)
                             model.showToast("已删除截图记录")
                         }
+                        OBButton(title: "压缩导出", style: .secondary) { compressRecord = record }
                         OBButton(title: "访达显示", style: .secondary) { revealInFinder(record) }
                         OBButton(title: "贴到屏幕", style: .secondary) { onPinToScreen(record) }
                         OBButton(title: "继续标注", style: .secondary) { onAnnotate(record) }
@@ -242,6 +245,16 @@ public struct ScreenshotsWorkbenchView: View {
                     }
                 }
                 .padding(.top, 12)
+                .popover(item: $compressRecord, arrowEdge: .top) { record in
+                    CompressionExportPopover(
+                        resolveURL: { [captureStore = model.captureStore] in
+                            await captureStore.fileURL(of: record)
+                        },
+                        sourceScale: NSScreen.main?.backingScaleFactor ?? 2,
+                        saveDirectory: model.settings.captureSaveDirectory,
+                        onToast: { model.showToast($0) }
+                    )
+                }
             } else {
                 EmptyBoxView(icon: .camera, title: "选择一张截图", message: "左侧选择截图查看详情")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -346,11 +359,18 @@ public struct ScreenshotsWorkbenchView: View {
                             model.deleteRecording(record.id)
                             model.showToast("已删除录屏记录")
                         }
+                        OBButton(title: "转 GIF", style: .secondary) { gifRecord = record }
                         OBButton(title: "访达显示", style: .secondary) { revealRecordingInFinder(record) }
                         OBButton(title: "复制 MP4 文件", style: .primary) { copyRecording(record) }
                     }
                 }
                 .padding(.top, 12)
+                .popover(item: $gifRecord, arrowEdge: .top) { record in
+                    GIFExportPopover(
+                        fileURL: model.recordingStore.fileURLSync(of: record),
+                        onToast: { model.showToast($0) }
+                    )
+                }
             } else {
                 EmptyBoxView(icon: .camera, title: "选择一段录屏", message: "左侧选择录屏查看与回放")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)

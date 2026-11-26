@@ -43,6 +43,21 @@ final class WindowRouter {
         recordingHUD.onTick = { [weak self] text in
             self?.onRecordingStatus(text)
         }
+        screenshotShelf.onSaveStitched = { [weak self] pngData in
+            self?.saveStitchedToRecentCaptures(pngData)
+        }
+    }
+
+    private func saveStitchedToRecentCaptures(_ pngData: Data) {
+        model.registry.registerUse("screenshots")
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = try? await model.captureStore.insert(png: pngData)
+            _ = try? await model.captureStore.enforceRetention(
+                limit: model.settings.captureMaxRecords, days: 30)
+            model.reloadCaptures()
+            model.showToast("已存入最近截图")
+        }
     }
 
     func screenshotToolDisabled() {
@@ -379,8 +394,8 @@ final class WindowRouter {
         captureInProgress = true
         hideLauncher()
         screenshotsWindow?.orderOut(nil)
-        // 只排除暂存条：屏幕贴图故意保留在画面内，方便把贴图与底层内容一起截入。
-        let excludedWindowIDs = screenshotShelf.windowIDs
+        // 排除暂存条与录屏交付浮条；屏幕贴图故意保留在画面内，方便把贴图与底层内容一起截入。
+        let excludedWindowIDs = screenshotShelf.windowIDs + recordingShelf.windowIDs
         screenshotShelf.hide()
         Task { @MainActor in
             defer {
