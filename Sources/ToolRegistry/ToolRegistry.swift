@@ -242,6 +242,14 @@ public final class ToolRegistry: ObservableObject {
                 memoryLabel: "<1 MB（打开画布时加载）"
             ),
             ToolDescriptor(
+                id: "disk-cleanup", name: "磁盘清理",
+                desc: "查看磁盘占用、开发产物与本机内存", category: .system,
+                keywords: "disk storage cleanup cpql 磁盘 清理 空间 内存",
+                defaultShortcut: nil, destination: .diskCleanup, isInstalled: true,
+                iconID: "storage", fgHex: "#d17636", bgHex: "#d176361c",
+                runtimeLabel: "按需扫描", memoryLabel: "按需加载"
+            ),
+            ToolDescriptor(
                 id: "color-picker",
                 name: "屏幕取色器",
                 desc: "吸取屏幕颜色并复制 HEX / RGB / OKLCH 色值",

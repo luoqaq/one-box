@@ -3,6 +3,7 @@
 *.xcodeproj
 DerivedData/
 Scripts/build/
+output/
 
 # 本地 / Agent 上下文（不随开源仓库公开）
 AGENTS.md

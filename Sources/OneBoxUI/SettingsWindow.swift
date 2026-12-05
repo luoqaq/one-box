@@ -318,8 +318,8 @@ public struct SettingsWindowView: View {
                         model.settings.showInDock.toggle()
                     }
                 }
-                SettingsRow(title: "点击菜单栏图标打开", desc: "左键单击菜单栏图标时的默认窗口") {
-                    OBSegmentedControl(options: [true, false], title: { $0 ? "百宝袋" : "剪贴板历史" },
+                SettingsRow(title: "点击菜单栏图标打开", desc: "左键单击菜单栏图标时的默认动作") {
+                    OBSegmentedControl(options: [true, false], title: { $0 ? "快捷浮窗" : "剪贴板历史" },
                                         selection: Binding(get: { model.settings.defaultOpenLauncher },
                                                            set: { model.settings.defaultOpenLauncher = $0 }))
                 }

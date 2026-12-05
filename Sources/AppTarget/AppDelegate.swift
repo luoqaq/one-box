@@ -4,6 +4,7 @@ import ToolRegistry
 import OneBoxUI
 import ClipboardHistory
 import ScreenCapture
+import DiskCleanup
 
 // MARK: - 应用委托：菜单栏外壳 + 依赖组装 + 热键注册
 
@@ -43,6 +44,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         router.onRecordingStatus = { [weak self] text in
             self?.applyRecordingStatus(text)
+        }
+        router.onWorkbenchVisibilityChanged = { [weak self] hasVisible in
+            self?.syncActivationPolicy(workbenchVisible: hasVisible)
         }
 
         toolEngine = ToolEngine(model: model) { [weak self] event in
@@ -87,10 +91,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.reloadRecordings()
     }
 
-    /// 按偏好切换 Dock 可见性：`.regular` 显示，`.accessory` 隐藏（菜单栏 Agent 形态）。
+    /// 按偏好与工作台可见状态切换 Dock / 窗口策略：
+    /// 工作台打开期间临时提升为 `.regular`，确保窗口进入标准桌面空间且不压在全屏应用上；
+    /// 工作台全部关闭且用户未开启「显示 Dock 图标」时回落为 `.accessory`。
     private func applyDockVisibility() {
-        let policy: NSApplication.ActivationPolicy = model.settings.showInDock ? .regular : .accessory
-        _ = NSApp.setActivationPolicy(policy)
+        syncActivationPolicy(workbenchVisible: router?.hasVisibleWorkbenchWindow ?? false)
+    }
+
+    private func syncActivationPolicy(workbenchVisible: Bool) {
+        let desired: NSApplication.ActivationPolicy = (model.settings.showInDock || workbenchVisible) ? .regular : .accessory
+        if NSApp.activationPolicy() != desired {
+            _ = NSApp.setActivationPolicy(desired)
+        }
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        guard model != nil, router != nil else { return }
+        if !model.settings.showInDock, !router.hasVisibleWorkbenchWindow {
+            syncActivationPolicy(workbenchVisible: false)
+        }
     }
 
     /// 同步全局与已创建窗口的外观模式。
@@ -174,14 +193,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 router.stopRecordingFromMenuBar()
                 return
             }
-            // 设置了「点击菜单栏默认打开」剪贴板历史时直达。
+            // 设置了「点击菜单栏默认打开」剪贴板历史时直达；默认弹出快捷浮窗。
             if model.settings.defaultOpenLauncher {
-                router.toggleLauncher()
+                router.toggleMenuBarPopover()
             } else if model.registry.isEnabled("clipboard") {
+                router.hideMenuBarPopover()
                 router.hideLauncher()
                 router.showClipboardWindow(initialSubView: .main)
             } else {
-                router.toggleLauncher()
+                router.toggleMenuBarPopover()
             }
         }
     }
@@ -241,6 +261,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         captureItem.target = self
         menu.addItem(captureItem)
 
+        let diskItem = NSMenuItem(title: "磁盘清理", action: #selector(menuOpenDiskCleanup), keyEquivalent: "")
+        diskItem.target = self
+        menu.addItem(diskItem)
+
         menu.addItem(.separator())
 
         let settingsItem = NSMenuItem(title: "偏好设置…", action: #selector(menuOpenSettings), keyEquivalent: "")
@@ -267,6 +291,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func menuStartCapture() {
         router.startSelectionCapture()
+    }
+
+    @objc private func menuOpenDiskCleanup() {
+        router.hideMenuBarPopover()
+        router.hideLauncher()
+        router.open(.diskCleanup)
     }
 
     @objc private func menuOpenSettings() {
@@ -356,5 +386,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         router?.shutdownRecording()
         model.clipboardService.stop()
+        // 防休眠断言随 App 会话结束兜底释放。
+        try? KeepAwakeController.shared.setEnabled(false)
     }
 }

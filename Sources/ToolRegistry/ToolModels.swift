@@ -14,6 +14,7 @@ public enum ToolDestination: String, Codable, Sendable, Hashable {
     case screenshots
     case capture
     case colorPicker
+    case diskCleanup
     case settings
 }
 

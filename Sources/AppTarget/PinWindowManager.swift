@@ -1,6 +1,5 @@
 import AppKit
 import ScreenCapture
-import ClipboardHistory
 
 // MARK: - 屏幕贴图：原地浮窗、四边四角等比缩放、置顶切换
 
@@ -143,14 +142,7 @@ final class PinPanelController: NSObject {
     }
 
     func copyImage() {
-        guard let rep = NSBitmapImageRep(data: captured.pngData) else { return }
-        rep.size = captured.pointSize
-        let image = NSImage(size: captured.pointSize)
-        image.addRepresentation(rep)
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.writeObjects([image])
-        pb.setString("1", forType: NSPasteboard.PasteboardType(OneBoxPasteboardMarker.type))
+        _ = captured.copyToPasteboard(markAsInternal: true)
     }
 
     func resetSize() {

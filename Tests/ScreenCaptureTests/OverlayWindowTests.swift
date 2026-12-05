@@ -9,6 +9,18 @@ import Testing
 @MainActor
 struct OverlayWindowTests {
 
+    @Test func windowTargetUsesAppKitCoordinatesOnSecondaryDisplay() {
+        let quartz = CGRect(x: -900, y: -420, width: 600, height: 320)
+        let frame = WindowCaptureTarget.appKitFrame(from: quartz, primaryTop: 1_000)
+        #expect(frame == CGRect(x: -900, y: 1_100, width: 600, height: 320))
+    }
+
+    @Test func windowClickAllowsMouseJitterWithoutTurningShortDragsIntoClicks() {
+        let start = CGPoint(x: 100, y: 100)
+        #expect(WindowCaptureTarget.isClick(from: start, to: CGPoint(x: 102, y: 103)))
+        #expect(!WindowCaptureTarget.isClick(from: start, to: CGPoint(x: 100, y: 110)))
+    }
+
     @Test func overlayWindowIsNonactivatingPanelForFullscreenSpaces() {
         let window = OverlayWindow(contentRect: CGRect(x: 0, y: 0, width: 100, height: 100))
         defer { window.close() }

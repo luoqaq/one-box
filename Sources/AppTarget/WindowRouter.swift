@@ -17,9 +17,11 @@ import ColorPicker
 @MainActor
 final class WindowRouter {
     let model: AppModel
+    private var menuBarPanel: NSPanel?
     private var launcherPanel: NSPanel?
     private var clipboardWindow: NSWindow?
     private var screenshotsWindow: NSWindow?
+    private var diskCleanupWindow: NSWindow?
     private let screenshotShelf = ScreenshotShelf()
     private let pinManager = PinWindowManager()
     private let recordingHUD = RecordingHUDController()
@@ -29,6 +31,12 @@ final class WindowRouter {
     private(set) var isRecording = false
     /// 菜单栏联动：录制中每秒回调计时文案，结束回调 nil。
     var onRecordingStatus: (String?) -> Void = { _ in }
+    /// 工作台可见性变化：用于在打开工具窗时切到 `.regular` 离开全屏浮层，关闭后按偏好回落。
+    var onWorkbenchVisibilityChanged: (Bool) -> Void = { _ in }
+
+    var hasVisibleWorkbenchWindow: Bool {
+        [clipboardWindow, screenshotsWindow, diskCleanupWindow].contains { $0?.isVisible == true }
+    }
 
     var onToggleToolEnabled: (String) -> Void = { _ in }
 
@@ -70,7 +78,7 @@ final class WindowRouter {
     }
 
     func applyAppearance(_ appearance: NSAppearance?) {
-        for window in [launcherPanel, clipboardWindow, screenshotsWindow].compactMap({ $0 }) {
+        for window in [menuBarPanel, launcherPanel, clipboardWindow, screenshotsWindow, diskCleanupWindow].compactMap({ $0 }) {
             window.appearance = appearance
             window.contentView?.needsDisplay = true
         }
@@ -81,6 +89,99 @@ final class WindowRouter {
         case .system: return nil
         case .light: return NSAppearance(named: .aqua)
         case .dark: return NSAppearance(named: .darkAqua)
+        }
+    }
+
+    // MARK: 菜单栏快捷浮窗
+
+    func toggleMenuBarPopover() {
+        if let panel = menuBarPanel, panel.isVisible {
+            panel.orderOut(nil)
+        } else {
+            showMenuBarPopover()
+        }
+    }
+
+    func hideMenuBarPopover() {
+        menuBarPanel?.orderOut(nil)
+    }
+
+    private func showMenuBarPopover() {
+        hideLauncher()
+        let panel = menuBarPanel ?? makeMenuBarPanel()
+        let view = MenuBarPopoverView(
+            registry: model.registry,
+            hotkeyLabel: { [weak self] tool in
+                self?.hotkeyDisplay(for: tool)
+            },
+            launcherHotkey: model.settings.hotkeyLauncher.display,
+            onOpenTool: { [weak self] dest in
+                self?.hideMenuBarPopover()
+                self?.open(dest)
+            },
+            onQuickAction: { [weak self] dest in
+                self?.hideMenuBarPopover()
+                self?.open(dest)
+            },
+            onOpenLauncher: { [weak self] in
+                self?.hideMenuBarPopover()
+                self?.showLauncher()
+            },
+            onOpenSettings: { [weak self] in
+                self?.hideMenuBarPopover()
+                self?.showSettings()
+            },
+            onQuit: {
+                NSApp.terminate(nil)
+            }
+        )
+        let hosting = NSHostingView(rootView: view)
+        hosting.safeAreaRegions = []
+        let size = hosting.fittingSize
+        panel.contentView = hosting
+        panel.setContentSize(NSSize(width: 296, height: max(120, size.height)))
+        positionPanelBelowStatusItem(panel, width: 296, height: max(120, size.height))
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+    }
+
+    private func makeMenuBarPanel() -> NSPanel {
+        let panel = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 296, height: 260),
+            styleMask: [.nonactivatingPanel, .titled, .fullSizeContentView],
+            backing: .buffered, defer: false
+        )
+        panel.title = "OneBox"
+        panel.titlebarAppearsTransparent = true
+        panel.titleVisibility = .hidden
+        panel.isFloatingPanel = true
+        panel.level = .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.hasShadow = true
+        panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = true
+        panel.standardWindowButton(.closeButton)?.isHidden = true
+        panel.standardWindowButton(.miniaturizeButton)?.isHidden = true
+        panel.standardWindowButton(.zoomButton)?.isHidden = true
+        panel.appearance = currentAppearance()
+        menuBarPanel = panel
+        return panel
+    }
+
+    private func positionPanelBelowStatusItem(_ panel: NSPanel, width: CGFloat, height: CGFloat) {
+        if let button = AppDelegate.statusItemButton,
+           let buttonWin = button.window {
+            let screen = buttonWin.screen ?? NSScreen.main
+            let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            let rect = buttonWin.convertToScreen(button.convert(button.bounds, to: nil))
+            let rawX = rect.midX - width / 2
+            let x = max(visible.minX + 8, min(rawX, visible.maxX - width - 8))
+            let y = rect.minY - height - 6
+            panel.setFrameOrigin(NSPoint(x: x, y: max(visible.minY + 8, y)))
+        } else {
+            center(panel)
         }
     }
 
@@ -104,6 +205,7 @@ final class WindowRouter {
     }
 
     private func showLauncher() {
+        hideMenuBarPopover()
         let panel = launcherPanel ?? makeLauncherPanel()
         // 每次打开刷新 root，确保设置里改过的热键文案是最新的；也用于从设置同窗返回。
         panel.contentView = NSHostingView(rootView: makeLauncherView())
@@ -221,6 +323,8 @@ final class WindowRouter {
             startSelectionCapture()
         case .colorPicker:
             startColorPick()
+        case .diskCleanup:
+            showDiskCleanupWindow()
         case .settings:
             showSettings()
         }
@@ -239,7 +343,7 @@ final class WindowRouter {
                         window.orderOut(nil)
                         self?.showLauncher()
                     },
-                    onClose: { [weak window] in window?.close() },
+                    onClose: { [weak self, weak window] in self?.closeWorkbenchWindow(window) },
                     onOpenCapture: { [weak self] in
                         self?.startSelectionCapture()
                     },
@@ -256,7 +360,7 @@ final class WindowRouter {
                     window.orderOut(nil)
                     self?.showLauncher()
                 },
-                onClose: { [weak window] in window?.close() },
+                onClose: { [weak self, weak window] in self?.closeWorkbenchWindow(window) },
                 onOpenCapture: { [weak self] in
                     self?.startSelectionCapture()
                 },
@@ -284,7 +388,7 @@ final class WindowRouter {
                     window.orderOut(nil)
                     self?.showLauncher()
                 },
-                onClose: { [weak window] in window?.close() },
+                onClose: { [weak self, weak window] in self?.closeWorkbenchWindow(window) },
                 onStartCapture: { [weak self] in
                     self?.startSelectionCapture()
                 },
@@ -300,6 +404,23 @@ final class WindowRouter {
         screenshotsWindow = window
         show(window)
         model.reloadCaptures()
+    }
+
+    private func showDiskCleanupWindow() {
+        let window = diskCleanupWindow ?? makeWorkbenchWindow()
+        if diskCleanupWindow == nil {
+            window.styleMask.insert(.resizable)
+            window.minSize = NSSize(width: 920, height: 600)
+            window.setContentSize(NSSize(width: 1100, height: 720))
+            window.center()
+            window.contentView = NSHostingView(rootView: DiskCleanupWorkbenchView(
+                onBack: { [weak self, weak window] in window?.orderOut(nil); self?.showLauncher() },
+                onClose: { [weak self, weak window] in self?.closeWorkbenchWindow(window) }
+            ))
+        }
+        diskCleanupWindow = window
+        model.registry.registerUse("disk-cleanup")
+        show(window)
     }
 
     // MARK: 设置（与百宝袋同面板，失焦关闭）
@@ -328,22 +449,17 @@ final class WindowRouter {
         Task { @MainActor in
             defer { captureInProgress = false }
             let url = await model.captureStore.fileURL(of: record)
-            guard let data = try? Data(contentsOf: url),
-                  let source = CGImageSourceCreateWithData(data as CFData, nil),
-                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            guard let data = try? Data(contentsOf: url), let captured = CapturedImage(pngData: data) else {
                 model.showToast("读取截图文件失败")
                 return
             }
-            let captured = CapturedImage(
-                image: image,
-                pngData: data,
-                pointSize: CGSize(width: image.width, height: image.height),
-                pixelSize: CGSize(width: image.width, height: image.height)
-            )
             hideLauncher()
             screenshotsWindow?.orderOut(nil)
             screenshotShelf.hide()
-            let outcome = await model.captureService.requestAnnotate(captured: captured)
+            let outcome = await model.captureService.requestAnnotate(
+                captured: captured,
+                saveDirectory: captureSaveDirectory
+            )
             handleCaptureOutcome(outcome)
             if model.registry.isEnabled("screenshots") { screenshotShelf.restore() }
         }
@@ -418,7 +534,8 @@ final class WindowRouter {
                     audioDefaults: RecordingAudioOptions(
                         captureSystemAudio: model.settings.recordingCaptureSystemAudio,
                         captureMicrophone: model.settings.recordingCaptureMicrophone
-                    )
+                    ),
+                    saveDirectory: captureSaveDirectory
                 )
                 handleCaptureOutcome(outcome)
             } catch let error as ScreenCaptureError {
@@ -434,10 +551,17 @@ final class WindowRouter {
         }
     }
 
+    private var captureSaveDirectory: URL {
+        URL(fileURLWithPath: model.settings.captureSaveDirectory, isDirectory: true)
+    }
+
     private func handleCaptureOutcome(_ outcome: SelectionOutcome) {
         switch outcome {
         case .canceled: break
         case .selected(let captured): handleConfirmedCapture(captured)
+        case .saved(let captured):
+            model.showToast("已保存 JPG 文件")
+            recordCapture(captured)
         case .record(let request):
             startRecording(request)
         case .pinned(let captured, let globalRect):
@@ -460,8 +584,11 @@ final class WindowRouter {
 
     /// 贴图标注确认：复制到剪贴板，并按设置写入最近截图。
     private func handleConfirmedCapture(_ captured: CapturedImage) {
-        writeImageToPasteboard(pngData: captured.pngData, pointSize: captured.pointSize)
-        model.showToast("已复制到剪贴板")
+        model.showToast(captured.copyToPasteboard() ? "已复制到剪贴板" : "复制截图失败")
+        recordCapture(captured)
+    }
+
+    private func recordCapture(_ captured: CapturedImage) {
         model.registry.registerUse("screenshots")
         if model.settings.captureKeepRecords {
             Task { @MainActor in
@@ -627,39 +754,6 @@ final class WindowRouter {
         pb.setString("1", forType: NSPasteboard.PasteboardType(OneBoxPasteboardMarker.type))
     }
 
-    private func writeImageToPasteboard(_ image: CGImage, pointSize: CGSize? = nil) {
-        let size = pointSize ?? CGSize(width: image.width, height: image.height)
-        let nsImage = NSImage(cgImage: image, size: size)
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.writeObjects([nsImage])
-    }
-
-    /// 按 pointSize 写入剪贴板，保留 Retina 像素密度（避免被当成 1x 大图或糊图）。
-    private func writeImageToPasteboard(pngData: Data, pointSize: CGSize) {
-        guard let rep = NSBitmapImageRep(data: pngData) else { return }
-        rep.size = pointSize
-        let image = NSImage(size: pointSize)
-        image.addRepresentation(rep)
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.writeObjects([image])
-    }
-
-    private func savePNG(_ data: Data) {
-        let dir = URL(fileURLWithPath: model.settings.captureSaveDirectory, isDirectory: true)
-        do {
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let df = DateFormatter()
-            df.dateFormat = "yyyyMMdd-HHmmss"
-            let url = dir.appendingPathComponent("OneBox-\(df.string(from: Date())).png")
-            try data.write(to: url, options: .atomic)
-            model.showToast("已保存 PNG 文件")
-        } catch {
-            model.showToast("保存失败：\(error.localizedDescription)")
-        }
-    }
-
     // MARK: 窗口工厂
 
     private func makeWorkbenchWindow() -> NSWindow {
@@ -674,9 +768,10 @@ final class WindowRouter {
         window.isOpaque = false
         window.hasShadow = true
         window.isReleasedWhenClosed = false
-        // 普通窗口层级：否则会压住「系统设置」等标准窗口，授权时无法点到前面。
+        // 标准桌面窗口层级：失焦时保持打开并自然退到其他窗口后面，不压在全屏应用上。
+        // （仅百宝袋首页等瞬态面板才用 .fullScreenAuxiliary + hidesOnDeactivate。）
         window.level = .normal
-        window.collectionBehavior = [.fullScreenAuxiliary]
+        window.collectionBehavior = []
         window.standardWindowButton(.closeButton)?.isHidden = true
         window.standardWindowButton(.miniaturizeButton)?.isHidden = true
         window.standardWindowButton(.zoomButton)?.isHidden = true
@@ -686,9 +781,26 @@ final class WindowRouter {
         return window
     }
 
+    /// 关闭工作台窗口仅隐藏（orderOut），保留后台扫描等任务与状态，不触发销毁。
+    private func closeWorkbenchWindow(_ window: NSWindow?) {
+        window?.orderOut(nil)
+        onWorkbenchVisibilityChanged(hasVisibleWorkbenchWindow)
+    }
+
     private func show(_ window: NSWindow) {
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
+        let wasRegular = NSApp.activationPolicy() == .regular
+        onWorkbenchVisibilityChanged(true)
+        if wasRegular {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+        } else {
+            // .accessory -> .regular 切换需要与 WindowServer 完成一次策略同步，
+            // 稍等 60ms 再激活前台，确保系统自动切到标准桌面空间而非贴在全屏应用上。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                NSApp.activate(ignoringOtherApps: true)
+                window.makeKeyAndOrderFront(nil)
+            }
+        }
     }
 
     private func center(_ window: NSWindow) {

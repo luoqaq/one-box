@@ -90,7 +90,8 @@ public final class AppSettings: ObservableObject {
         captureKeepRecords = defaults.object(forKey: prefix + ".capture.keepRecords") as? Bool ?? true
         captureMaxRecords = defaults.object(forKey: prefix + ".capture.maxRecords") as? Int ?? 100
         captureSaveDirectory = defaults.string(forKey: prefix + ".capture.saveDirectory")
-            ?? NSHomeDirectory() + "/Pictures/OneBox"
+            ?? FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first?.path
+            ?? NSHomeDirectory() + "/Downloads"
         recordingCaptureSystemAudio = defaults.bool(forKey: prefix + ".recording.captureSystemAudio")
         recordingCaptureMicrophone = defaults.bool(forKey: prefix + ".recording.captureMicrophone")
     }

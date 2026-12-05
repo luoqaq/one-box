@@ -21,9 +21,9 @@ struct ToolRegistryTests {
         #expect(registry.isEnabled("clipboard"))
         #expect(registry.isEnabled("screenshots"))
         #expect(!registry.isEnabled("color-picker"))
-        #expect(registry.builtinTools.map(\.id) == ["clipboard", "screenshots", "color-picker"])
+        #expect(registry.builtinTools.map(\.id) == ["clipboard", "screenshots", "disk-cleanup", "color-picker"])
         #expect(registry.enabledCount == 2)
-        #expect(registry.disabledCount == 1)
+        #expect(registry.disabledCount == 2)
     }
 
     @Test("拼音简拼与全拼搜索命中")
@@ -78,7 +78,7 @@ struct ToolRegistryTests {
         let registry = ToolRegistry(defaults: makeDefaults())
         let disabled = registry.filteredTools(filter: .disabled, search: "", sortMode: .pinned, showInactive: true)
         #expect(disabled.allSatisfy { registry.availability(of: $0) == .disabled })
-        #expect(disabled.count == 1)
+        #expect(disabled.count == 2)
 
         let enabled = registry.filteredTools(filter: .enabled, search: "", sortMode: .frequent, showInactive: true)
         #expect(enabled.count == 2)

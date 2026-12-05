@@ -3,11 +3,13 @@ import Annotation
 import AVFoundation
 import VisionKit
 import ClipboardHistory
+import UniformTypeIdentifiers
 
 /// 选区 / 贴图标注遮罩的内部结果。
 enum OverlayCompletion {
     case canceled
     case confirmed(CapturedImage)
+    case saved(CapturedImage)
     case staged(CapturedImage)
     case pinned(CapturedImage, CGRect)
     case record(RecordingRequest)
@@ -111,7 +113,7 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
     }
 
     private enum SelectionDragKind {
-        case create(anchor: CGPoint)
+        case create(anchor: CGPoint, windowOnClick: WindowCaptureTarget?)
         case move(startPoint: CGPoint, original: CGRect)
         case resize(handle: SelectionEditing.Handle, original: CGRect)
     }
@@ -125,6 +127,13 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
     private var selectionDrag: SelectionDragKind?
     private var dragActive = false
     private var selectionRect: CGRect?
+    private var windowTargets: [WindowCaptureTarget] = []
+    private var hoveredWindow: WindowCaptureTarget?
+    private var windowCaptureTask: Task<Void, Never>?
+    private var windowCapture: CapturedImage?
+    private var windowPixelSource: PixelSource?
+    private var saveDirectory: URL?
+    private var savePanel: NSSavePanel?
 
     private var annotations: [OverlayAnnotation] = []
     private var redoStack: [OverlayAnnotation] = []
@@ -168,11 +177,15 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
     /// 全屏定格后并行框选调整与标注。
     static func run(
         snapshots: [ScreenSnapshot],
-        audioDefaults: RecordingAudioOptions = RecordingAudioOptions(),
+        windowTargets: [WindowCaptureTarget],
+        audioDefaults: RecordingAudioOptions,
+        saveDirectory: URL?,
         crop: @escaping @MainActor (CGRect) throws -> CapturedImage
     ) async -> OverlayCompletion {
         let controller = SelectionOverlayController()
         controller.mode = .live(snapshots: snapshots, crop: crop)
+        controller.windowTargets = windowTargets
+        controller.saveDirectory = saveDirectory
         controller.recordSystemAudio = audioDefaults.captureSystemAudio
         controller.recordMicrophone = audioDefaults.captureMicrophone
         controller.recordMicDenied = MicrophonePermission.isDenied
@@ -185,9 +198,10 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
     }
 
     /// 直接进入贴图标注（历史「继续标注」）。
-    static func runAnnotate(captured: CapturedImage) async -> OverlayCompletion {
+    static func runAnnotate(captured: CapturedImage, saveDirectory: URL?) async -> OverlayCompletion {
         let controller = SelectionOverlayController()
         controller.mode = .annotateOnly(captured)
+        controller.saveDirectory = saveDirectory
         current = controller
         return await withCheckedContinuation { continuation in
             MainActor.assumeIsolated {
@@ -205,6 +219,7 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
         // 框选完成后默认即处于矩形框标注态，选区内直接拖拽即可画框；拖边框移动，拖控制点缩放。
         activeTool = .rectangle
         NSCursor.crosshair.push()
+        updateHoverCursor(at: NSEvent.mouseLocation)
     }
 
     private func startAnnotateOnly(
@@ -268,6 +283,8 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
     private func finish(_ completion: OverlayCompletion) {
         guard !finished else { return }
         finished = true
+        windowCaptureTask?.cancel()
+        windowCaptureTask = nil
         if let monitor = keyMonitor {
             NSEvent.removeMonitor(monitor)
             keyMonitor = nil
@@ -300,6 +317,8 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
     // MARK: - 键盘
 
     private func handleKeyDown(_ event: NSEvent) -> NSEvent? {
+        if savePanel != nil { return event }
+        if windowCaptureTask != nil, event.keyCode != 53 { return nil }
         if ocrActive {
             if event.keyCode == 53 { exitOCR(); return nil }
             if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "c" {
@@ -417,6 +436,12 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
 
     /// 延迟准备马赛克像素缓冲，避免未用打码时拷贝全屏 RGBA。
     private func pixelSource(containing globalPoint: CGPoint) -> PixelSource? {
+        if showingWindowCapture, let windowCapture, let selectionRect {
+            if windowPixelSource == nil {
+                windowPixelSource = Self.makePixelBuffer(of: windowCapture.image, frame: selectionRect)
+            }
+            return windowPixelSource
+        }
         if let existing = pixelSources.first(where: { $0.frame.contains(globalPoint) }) {
             return existing
         }
@@ -444,54 +469,85 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
     }
 
     private func confirmAndFinish(delivery: Delivery = .copy) {
-        guard let selection = selectionRect, let mode else { return }
-        commitTextInput()
-
-        let baseCaptured: CapturedImage
-        let exportSelection: CGRect
-        switch mode {
-        case .live(_, let crop):
-            exportSelection = CGRect(
-                x: selection.minX.rounded(.down),
-                y: selection.minY.rounded(.down),
-                width: selection.width.rounded(.down),
-                height: selection.height.rounded(.down)
-            )
-            do {
-                baseCaptured = try crop(exportSelection)
-            } catch {
-                finish(.failed(error.localizedDescription))
-                return
-            }
-        case .annotateOnly(let captured):
-            exportSelection = selection
-            baseCaptured = captured
-        }
-
-        let exportAnnotations = Self.toExportAnnotations(
-            annotations,
-            selection: exportSelection,
-            imageSize: CGSize(width: baseCaptured.image.width, height: baseCaptured.image.height)
-        )
         do {
-            let rendered = try AnnotationRenderer.render(base: baseCaptured.image, annotations: exportAnnotations)
-            let png = try ScreenCaptureService.pngData(of: rendered)
-            let result = CapturedImage(
-                image: rendered,
-                pngData: png,
-                pointSize: baseCaptured.pointSize,
-                pixelSize: CGSize(width: rendered.width, height: rendered.height)
-            )
+            let (result, frame) = try renderSelection()
             switch delivery {
             case .copy:
                 finish(.confirmed(result))
             case .stage:
                 finish(.staged(result))
             case .pin:
-                finish(.pinned(result, exportSelection))
+                finish(.pinned(result, frame))
             }
         } catch {
             finish(.failed(error.localizedDescription))
+        }
+    }
+
+    private func selectionBase() throws -> (CapturedImage, CGRect) {
+        guard let selection = selectionRect, let mode else { throw ScreenCaptureError.invalidSelection }
+        switch mode {
+        case .live(_, let crop):
+            if let windowCapture, recordingScope == .selection { return (windowCapture, selection) }
+            let rect = CGRect(
+                x: selection.minX.rounded(.down),
+                y: selection.minY.rounded(.down),
+                width: selection.width.rounded(.down),
+                height: selection.height.rounded(.down)
+            )
+            return (try crop(rect), rect)
+        case .annotateOnly(let captured):
+            return (captured, selection)
+        }
+    }
+
+    private func renderSelection() throws -> (CapturedImage, CGRect) {
+        commitTextInput()
+        let (base, frame) = try selectionBase()
+        let items = Self.toExportAnnotations(annotations, selection: frame, imageSize: base.pixelSize)
+        guard !items.isEmpty else { return (base, frame) }
+        let rendered = try AnnotationRenderer.render(base: base.image, annotations: items)
+        return (CapturedImage(
+            image: rendered,
+            pngData: try ScreenCaptureService.pngData(of: rendered),
+            pointSize: base.pointSize,
+            pixelSize: CGSize(width: rendered.width, height: rendered.height)
+        ), frame)
+    }
+
+    private func showSavePanel() {
+        guard savePanel == nil, let host = toolDock?.window else { return }
+        let panel = NSSavePanel()
+        panel.title = "保存截图"
+        panel.prompt = "保存"
+        panel.allowedContentTypes = [.jpeg]
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        let files = FileManager.default
+        panel.directoryURL = files.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        if let saveDirectory {
+            do {
+                try files.createDirectory(at: saveDirectory, withIntermediateDirectories: true)
+                panel.directoryURL = saveDirectory
+            } catch {
+                // 默认目录不可用时，仍允许从系统下载目录选择保存路径。
+            }
+        }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        panel.nameFieldStringValue = "OneBox-\(formatter.string(from: Date())).jpg"
+        savePanel = panel
+        panel.beginSheetModal(for: host) { [weak self] response in
+            guard let self else { return }
+            self.savePanel = nil
+            guard response == .OK, let url = panel.url else { return }
+            do {
+                let (result, _) = try self.renderSelection()
+                try result.jpegData().write(to: url, options: .atomic)
+                self.finish(.saved(result))
+            } catch {
+                self.toolDock?.showTransientStatus("保存失败，请重试")
+            }
         }
     }
 
@@ -599,6 +655,8 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
             finish(.canceled)
         case .stage:
             confirmAndFinish(delivery: .stage)
+        case .save:
+            showSavePanel()
         }
     }
 
@@ -800,7 +858,7 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
     @objc func ocrTapped(_ sender: NSControl) {
         closePopover()
         if ocrActive { exitOCR(); return }
-        guard let selection = selectionRect, let mode else { return }
+        guard let selection = selectionRect else { return }
         commitTextInput()
         guard ImageAnalyzer.isSupported else {
             toolDock?.setOCR(active: false, status: "此 Mac 不支持取字", canCopy: false)
@@ -813,17 +871,8 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
             layoutChrome()
             return
         }
-        let exportSelection: CGRect
-        let captured: CapturedImage
         do {
-            switch mode {
-            case .live(_, let crop):
-                exportSelection = CGRect(x: selection.minX.rounded(.down), y: selection.minY.rounded(.down), width: selection.width.rounded(.down), height: selection.height.rounded(.down))
-                captured = try crop(exportSelection)
-            case .annotateOnly(let image):
-                exportSelection = selection
-                captured = image
-            }
+            let (captured, exportSelection) = try selectionBase()
             let items = Self.toExportAnnotations(annotations, selection: exportSelection, imageSize: CGSize(width: captured.image.width, height: captured.image.height))
             let image = try AnnotationRenderer.render(base: captured.image, annotations: items)
             ocrActive = true
@@ -872,6 +921,7 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
     // MARK: - 鼠标：选区与标注并行路由
 
     fileprivate func beginDrag(at globalPoint: CGPoint) {
+        guard windowCaptureTask == nil else { return }
         // 弹层打开时：点弹层外关闭弹层并吞掉本次点击，点弹层背景不误触框选。
         if activePopover != nil {
             if !isPointOverPopover(globalPoint) {
@@ -884,7 +934,12 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
             beginAnnotateDrag(at: globalPoint)
             return
         }
-        if let existing = selectionRect {
+        if let existing = selectionRect, showingWindowCapture {
+            if existing.contains(globalPoint) {
+                beginAnnotateDrag(at: globalPoint)
+                return
+            }
+        } else if let existing = selectionRect {
             switch SelectionEditing.hitTest(
                 point: globalPoint,
                 in: existing,
@@ -928,9 +983,13 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
             }
         }
         commitTextInput()
-        selectionDrag = .create(anchor: globalPoint)
+        let target = selectionRect == nil ? windowTargets.first { $0.frame.contains(globalPoint) } : nil
+        selectionDrag = .create(anchor: globalPoint, windowOnClick: target)
         dragActive = true
         selectionRect = nil
+        hoveredWindow = nil
+        windowCapture = nil
+        windowPixelSource = nil
         toolDock?.isHidden = true
         lockedDragCursor = .crosshair
         applyCursor(.crosshair)
@@ -946,6 +1005,10 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
             return
         }
         guard let selectionDrag else { return }
+        if case .create(let anchor, .some) = selectionDrag {
+            guard !WindowCaptureTarget.isClick(from: anchor, to: globalPoint) else { return }
+            self.selectionDrag = .create(anchor: anchor, windowOnClick: nil)
+        }
         applySelectionDrag(selectionDrag, to: globalPoint)
         refresh()
     }
@@ -958,31 +1021,50 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
             return
         }
         guard let selectionDrag else { return }
-        switch selectionDrag {
-        case .create(let anchor):
-            let rect = Self.rect(from: anchor, to: globalPoint)
-            if rect.width >= Self.minimumSelectionSize, rect.height >= Self.minimumSelectionSize {
-                selectionRect = rect
-            } else {
-                selectionRect = nil
-            }
-        case .move, .resize:
-            applySelectionDrag(selectionDrag, to: globalPoint)
-            if let rect = selectionRect,
-               rect.width < Self.minimumSelectionSize || rect.height < Self.minimumSelectionSize {
-                selectionRect = nil
-            }
-        }
         self.selectionDrag = nil
         dragActive = false
         lockedDragCursor = nil
+        if case .create(let anchor, let target?) = selectionDrag,
+           WindowCaptureTarget.isClick(from: anchor, to: globalPoint) {
+            selectWindow(target)
+            return
+        }
+        applySelectionDrag(selectionDrag, to: globalPoint)
+        if let rect = selectionRect,
+           rect.width < Self.minimumSelectionSize || rect.height < Self.minimumSelectionSize {
+            selectionRect = nil
+        }
         refresh()
         updateHoverCursor(at: globalPoint)
     }
 
+    private var showingWindowCapture: Bool {
+        windowCapture != nil && recordingScope == .selection
+    }
+
+    private func selectWindow(_ target: WindowCaptureTarget) {
+        hoveredWindow = target
+        refresh()
+        windowCaptureTask = Task { [weak self] in
+            do {
+                let capture = try await ScreenCaptureService.captureWindow(target)
+                guard let self, !Task.isCancelled else { return }
+                self.windowCaptureTask = nil
+                self.hoveredWindow = nil
+                self.windowCapture = capture
+                self.selectionRect = target.frame
+                self.refresh()
+                self.updateHoverCursor(at: NSEvent.mouseLocation)
+            } catch {
+                guard !Task.isCancelled else { return }
+                self?.finish(.failed(error.localizedDescription))
+            }
+        }
+    }
+
     private func applySelectionDrag(_ kind: SelectionDragKind, to globalPoint: CGPoint) {
         switch kind {
-        case .create(let anchor):
+        case .create(let anchor, _):
             selectionRect = Self.rect(from: anchor, to: globalPoint)
         case .move(let startPoint, let original):
             selectionRect = SelectionEditing.move(
@@ -1005,7 +1087,7 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
             applyCursor(lockedDragCursor)
             return
         }
-        guard !dragActive else { return }
+        guard !dragActive, windowCaptureTask == nil else { return }
         if isPointOverToolDock(globalPoint) || isPointOverPopover(globalPoint) {
             applyCursor(.arrow)
             return
@@ -1015,7 +1097,16 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
             return
         }
         guard let selection = selectionRect else {
-            applyCursor(.crosshair)
+            let target = windowTargets.first { $0.frame.contains(globalPoint) }
+            if hoveredWindow != target {
+                hoveredWindow = target
+                refresh()
+            }
+            applyCursor(target == nil ? .crosshair : .pointingHand)
+            return
+        }
+        if showingWindowCapture {
+            applyCursor(selection.contains(globalPoint) && activeTool == .text ? .iBeam : .crosshair)
             return
         }
         switch SelectionEditing.hitTest(
@@ -1301,9 +1392,10 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
             )
             return
         }
-        let hostScreen = NSScreen.screens.first {
+        let screens = NSScreen.screens
+        let hostScreen = screens.first {
             $0.frame.contains(CGPoint(x: selection.midX, y: selection.midY))
-        }
+        } ?? screens.first { $0.frame.intersects(selection) }
         var origin = CGPoint(x: selection.maxX - width, y: selection.minY - 10 - height)
         if let screen = hostScreen {
             if origin.y < screen.frame.minY + 6 {
@@ -1316,6 +1408,7 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
             }
             origin.x = min(origin.x, screen.frame.maxX - width - 6)
             origin.x = max(origin.x, screen.frame.minX + 6)
+            origin.y = max(screen.frame.minY + 6, min(origin.y, screen.frame.maxY - height - 6))
         }
         place(dock, origin: origin, size: CGSize(width: width, height: height))
     }
@@ -1349,14 +1442,8 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
 
     fileprivate func drawOverlay(in view: NSView, screenFrame: CGRect) {
         let bounds = view.bounds
-        let localSelection = selectionRect.map {
-            CGRect(
-                x: $0.minX - screenFrame.minX,
-                y: $0.minY - screenFrame.minY,
-                width: $0.width,
-                height: $0.height
-            )
-        }
+        let localSelection = selectionRect?.offsetBy(dx: -screenFrame.minX, dy: -screenFrame.minY)
+        let localHighlight = localSelection ?? hoveredWindow?.frame.offsetBy(dx: -screenFrame.minX, dy: -screenFrame.minY)
 
         // 实时模式：先画定格全屏底图，再盖半透明遮罩（选区内挖空保留原图）
         if case .live(let snapshots, _) = mode,
@@ -1365,7 +1452,7 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
         }
 
         NSColor(srgbRed: 10 / 255, green: 14 / 255, blue: 22 / 255, alpha: 0.48).setFill()
-        if let local = localSelection, isLiveMode {
+        if let local = localHighlight, isLiveMode {
             let hole = local.intersection(bounds)
             if !hole.isNull, hole.width > 0, hole.height > 0 {
                 let path = NSBezierPath()
@@ -1380,15 +1467,19 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
             bounds.fill()
         }
 
+        if let sel = localSelection {
+            if case .annotateOnly(let captured) = mode {
+                drawCapturedImage(captured.image, in: sel)
+            } else if let windowCapture, showingWindowCapture {
+                NSColor.white.setFill()
+                sel.fill()
+                drawCapturedImage(windowCapture.image, in: sel)
+            }
+        }
         if isLiveMode {
             drawHintPill(in: bounds, hasSelection: selectionRect != nil && !dragActive)
         }
-
         guard let sel = localSelection else { return }
-
-        if case .annotateOnly(let captured) = mode {
-            drawCapturedImage(captured.image, in: sel)
-        }
 
         // 标注裁切在选区内绘制：选区缩放或移动时，已画标注锚定在屏幕原位，超出选区部分自动裁掉
         if let cg = NSGraphicsContext.current?.cgContext {
@@ -1415,7 +1506,7 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
 
         // 实时模式下始终展示尺寸 HUD；手柄仅选区模式展示（全屏预览无需再拖手柄）
         if isLiveMode {
-            if !isFullscreenPreview {
+            if !isFullscreenPreview, !showingWindowCapture {
                 drawHandles(around: sel)
             }
             drawSizeHUD(for: sel, in: bounds)
@@ -1660,14 +1751,14 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
         }
         let segments: [Segment] = hasSelection
             ? [
-                Segment(text: "选区内直接标注 · 拖边框移动 · 拖控制点缩放", isKey: false),
+                Segment(text: showingWindowCapture ? "窗口内直接标注" : "选区内直接标注 · 拖边框移动 · 拖控制点缩放", isKey: false),
                 Segment(text: "⏎", isKey: true),
                 Segment(text: "完成", isKey: false),
                 Segment(text: "⎋", isKey: true),
                 Segment(text: "取消", isKey: false),
             ]
             : [
-                Segment(text: "拖拽框选区域", isKey: false),
+                Segment(text: "单击截取窗口 · 拖拽框选区域", isKey: false),
                 Segment(text: "⎋", isKey: true),
                 Segment(text: "取消", isKey: false),
             ]
@@ -1871,6 +1962,7 @@ final class AnnotateToolDock: NSStackView {
         case cancel = 1
         case confirm = 2
         case stage = 3
+        case save = 4
     }
 
     static let brandYellow = NSColor(srgbRed: 250 / 255, green: 204 / 255, blue: 21 / 255, alpha: 1)
@@ -2043,7 +2135,16 @@ final class AnnotateToolDock: NSStackView {
 
         appendSeparator()
 
-        // 7. 取消 / 完成复制
+        // 7. 下载 / 取消 / 完成复制
+        let save = DockItemButton(
+            icon: .symbol("arrow.down.to.line"),
+            toolTip: "下载截图（保存为 JPG）",
+            target: target,
+            action: #selector(SelectionOverlayController.confirmButtonTapped(_:))
+        )
+        save.tag = ActionTag.save.rawValue
+        addArrangedSubview(save)
+
         let cancel = DockItemButton(
             icon: .symbol("xmark"),
             toolTip: "取消 Esc",

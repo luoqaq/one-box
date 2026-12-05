@@ -543,14 +543,11 @@ public struct ScreenshotsWorkbenchView: View {
     private func recopy(_ record: CaptureRecord) {
         Task { @MainActor in
             let url = await model.captureStore.fileURL(of: record)
-            if let data = try? Data(contentsOf: url), let image = NSImage(data: data) {
-                let pb = NSPasteboard.general
-                pb.clearContents()
-                pb.writeObjects([image])
-                model.showToast("已重新复制到剪贴板")
-            } else {
+            guard let data = try? Data(contentsOf: url), let captured = CapturedImage(pngData: data) else {
                 model.showToast("读取截图文件失败")
+                return
             }
+            model.showToast(captured.copyToPasteboard() ? "已重新复制到剪贴板" : "复制截图失败")
         }
     }
 

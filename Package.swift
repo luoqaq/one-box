@@ -9,6 +9,7 @@ let package = Package(
     ],
     targets: [
         .target(name: "HotKeys"),
+        .target(name: "DiskCleanup"),
         .target(name: "ToolRegistry"),
         .target(name: "ClipboardStore"),
         .target(name: "CaptureStore"),
@@ -20,6 +21,7 @@ let package = Package(
         .target(
             name: "OneBoxUI",
             dependencies: [
+                "DiskCleanup",
                 "HotKeys",
                 "ToolRegistry",
                 "ToolLauncherUI",
@@ -34,6 +36,7 @@ let package = Package(
         .executableTarget(
             name: "AppTarget",
             dependencies: [
+                "DiskCleanup",
                 "HotKeys",
                 "ToolRegistry",
                 "ToolLauncherUI",
@@ -47,6 +50,7 @@ let package = Package(
             ]
         ),
         .testTarget(name: "HotKeysTests", dependencies: ["HotKeys"]),
+        .testTarget(name: "DiskCleanupTests", dependencies: ["DiskCleanup"]),
         .testTarget(name: "ClipboardStoreTests", dependencies: ["ClipboardStore"]),
         .testTarget(name: "CaptureStoreTests", dependencies: ["CaptureStore"]),
         .testTarget(name: "ClipboardHistoryTests", dependencies: ["ClipboardHistory"]),

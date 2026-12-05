@@ -98,9 +98,7 @@ public enum ImageCompressor {
         let data: Data
         let ext: String
         if let quality = preset.jpegQuality {
-            // JPEG 无透明通道：先合成白底，避免透明区域发黑。
-            let flattened = try flattenOnWhite(scaled)
-            data = try encode(flattened, type: UTType.jpeg, quality: quality)
+            data = try jpegData(of: scaled, quality: quality)
             ext = "jpg"
         } else {
             data = try encode(scaled, type: UTType.png, quality: nil)
@@ -173,6 +171,11 @@ public enum ImageCompressor {
         return scaled
     }
 
+    static func jpegData(of image: CGImage, quality: Double, dpi: CGSize? = nil) throws -> Data {
+        // JPEG 无透明通道：先合成白底，避免透明区域发黑。
+        try encode(flattenOnWhite(image), type: .jpeg, quality: quality, dpi: dpi)
+    }
+
     /// 透明图合成到白底（JPEG 输出前置步骤）。
     static func flattenOnWhite(_ image: CGImage) throws -> CGImage {
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
@@ -192,7 +195,7 @@ public enum ImageCompressor {
         return flattened
     }
 
-    private static func encode(_ image: CGImage, type: UTType, quality: Double?) throws -> Data {
+    private static func encode(_ image: CGImage, type: UTType, quality: Double?, dpi: CGSize? = nil) throws -> Data {
         let data = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(data, type.identifier as CFString, 1, nil) else {
             throw CocoaError(.fileWriteUnknown)
@@ -200,6 +203,10 @@ public enum ImageCompressor {
         var properties: [CFString: Any] = [:]
         if let quality {
             properties[kCGImageDestinationLossyCompressionQuality] = quality
+        }
+        if let dpi {
+            properties[kCGImagePropertyDPIWidth] = dpi.width
+            properties[kCGImagePropertyDPIHeight] = dpi.height
         }
         CGImageDestinationAddImage(destination, image, properties as CFDictionary)
         guard CGImageDestinationFinalize(destination) else {

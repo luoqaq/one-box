@@ -47,13 +47,23 @@ public final class ScreenCaptureService {
     /// 选区内也可经「录屏▾」配置音频后直接开始短录屏（SelectionOutcome.record）。
     public func requestSelectionCapture(
         excludingWindowIDs: [CGWindowID] = [],
-        audioDefaults: RecordingAudioOptions = RecordingAudioOptions()
+        audioDefaults: RecordingAudioOptions = RecordingAudioOptions(),
+        saveDirectory: URL? = nil
     ) async throws -> SelectionOutcome {
         guard authorizationStatus() else {
             throw ScreenCaptureError.notAuthorized
         }
         let snapshots = try await captureFullScreenSnapshots(excludingWindowIDs: excludingWindowIDs)
-        let completion = await SelectionOverlayController.run(snapshots: snapshots, audioDefaults: audioDefaults) { rect in
+        let windowTargets = WindowCaptureTarget.onScreen(
+            primaryTop: snapshots[0].frame.maxY,
+            excludingWindowIDs: excludingWindowIDs
+        )
+        let completion = await SelectionOverlayController.run(
+            snapshots: snapshots,
+            windowTargets: windowTargets,
+            audioDefaults: audioDefaults,
+            saveDirectory: saveDirectory
+        ) { rect in
             try Self.cropSnapshots(snapshots, globalRect: rect)
         }
         switch completion {
@@ -61,6 +71,8 @@ public final class ScreenCaptureService {
             return .canceled
         case .confirmed(let captured):
             return .selected(captured)
+        case .saved(let captured):
+            return .saved(captured)
         case .staged(let captured):
             return .staged(captured)
         case .pinned(let captured, let globalRect):
@@ -73,13 +85,15 @@ public final class ScreenCaptureService {
     }
 
     /// 对已有截图进入贴图标注（工作台「继续标注」）。
-    public func requestAnnotate(captured: CapturedImage) async -> SelectionOutcome {
-        let completion = await SelectionOverlayController.runAnnotate(captured: captured)
+    public func requestAnnotate(captured: CapturedImage, saveDirectory: URL? = nil) async -> SelectionOutcome {
+        let completion = await SelectionOverlayController.runAnnotate(captured: captured, saveDirectory: saveDirectory)
         switch completion {
         case .canceled:
             return .canceled
         case .confirmed(let result):
             return .selected(result)
+        case .saved(let result):
+            return .saved(result)
         case .staged(let result):
             return .staged(result)
         case .pinned(let result, let globalRect):
@@ -90,6 +104,32 @@ public final class ScreenCaptureService {
         case .failed(let reason):
             return .failed(reason)
         }
+    }
+
+    static func captureWindow(_ target: WindowCaptureTarget) async throws -> CapturedImage {
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+        guard let window = content.windows.first(where: { $0.windowID == target.id }) else {
+            throw ScreenCaptureError.captureFailed("所选窗口已关闭或无法截取")
+        }
+        let filter = SCContentFilter(desktopIndependentWindow: window)
+        let configuration = SCStreamConfiguration()
+        configuration.showsCursor = false
+        configuration.ignoreShadowsSingleWindow = true
+        configuration.ignoreGlobalClipSingleWindow = true
+        configuration.captureResolution = .best
+        let output = ScreenGeometry.streamOutputPixelSize(
+            contentRect: filter.contentRect,
+            pointPixelScale: CGFloat(filter.pointPixelScale)
+        )
+        configuration.width = output.width
+        configuration.height = output.height
+        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+        return CapturedImage(
+            image: image,
+            pngData: try pngData(of: image),
+            pointSize: filter.contentRect.size,
+            pixelSize: CGSize(width: image.width, height: image.height)
+        )
     }
 
     // MARK: - 矩形捕获

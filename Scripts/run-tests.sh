@@ -9,7 +9,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TEST_ROOT="/tmp/onebox-tests-$$"
-MODULES=(HotKeys ToolRegistry ClipboardStore CaptureStore ClipboardHistory Annotation ScreenCapture ColorPicker)
+MODULES=(DiskCleanup HotKeys ToolRegistry ClipboardStore CaptureStore ClipboardHistory Annotation ScreenCapture ColorPicker)
 
 rm -rf "$TEST_ROOT"
 mkdir -p "$TEST_ROOT/Sources" "$TEST_ROOT/Tests"
@@ -30,6 +30,7 @@ let package = Package(
     platforms: [.macOS("15.2")],
     targets: [
         .target(name: "HotKeys"),
+        .target(name: "DiskCleanup"),
         .target(name: "ToolRegistry"),
         .target(name: "ClipboardStore"),
         .target(name: "CaptureStore"),
@@ -38,6 +39,7 @@ let package = Package(
         .target(name: "ScreenCapture", dependencies: ["Annotation", "ClipboardHistory"]),
         .target(name: "ColorPicker"),
         .testTarget(name: "HotKeysTests", dependencies: ["HotKeys"]),
+        .testTarget(name: "DiskCleanupTests", dependencies: ["DiskCleanup"]),
         .testTarget(name: "ToolRegistryTests", dependencies: ["ToolRegistry"]),
         .testTarget(name: "ClipboardStoreTests", dependencies: ["ClipboardStore"]),
         .testTarget(name: "CaptureStoreTests", dependencies: ["CaptureStore"]),

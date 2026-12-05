@@ -62,6 +62,8 @@ public enum SelectionOutcome: Sendable {
     case canceled
     /// 确认后得到的最终图像（已含标注，若有）。
     case selected(CapturedImage)
+    /// 用户将截图保存为本地 JPEG 文件。
+    case saved(CapturedImage)
     /// 用户选择暂存已渲染图片。
     case staged(CapturedImage)
     /// 用户选择贴图：最终图像 + 选区全局坐标（AppKit，用于原地弹出贴图；
