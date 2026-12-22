@@ -1550,8 +1550,6 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
         switch annotation.kind {
         case .rectangle:
             let rect = toLocalRect(annotation.globalRect)
-            color.withAlphaComponent(0.08).setFill()
-            rect.fill()
             color.setStroke()
             let path = NSBezierPath(rect: rect)
             path.lineWidth = annotation.lineWidth

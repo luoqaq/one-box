@@ -187,8 +187,6 @@ public enum AnnotationRenderer {
             width: annotation.rect.width,
             height: annotation.rect.height
         )
-        context.setFillColor(CGColor(srgbRed: annotation.color.r, green: annotation.color.g, blue: annotation.color.b, alpha: 0.06))
-        context.fill(frame)
         context.setStrokeColor(annotation.color.cgColor)
         context.setLineWidth(annotation.strokeWidth)
         context.stroke(frame)

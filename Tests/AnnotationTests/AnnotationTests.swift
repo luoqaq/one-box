@@ -182,22 +182,34 @@ struct AnnotationTests {
 
     // MARK: - 矩形
 
-    @Test func rectangleRendersBorderAndTranslucentFill() throws {
-        let base = whiteImage(width: 100, height: 100)
+    @Test(arguments: [AnnotationColor.red, .blue])
+    func rectangleRendersBorderWithoutChangingInterior(color: AnnotationColor) throws {
+        let base = gradientImage(width: 60, height: 60)
         let annotation = Annotation(
             kind: .rectangle,
-            rect: CGRect(x: 20, y: 20, width: 60, height: 60),
-            color: .blue,
+            rect: CGRect(x: 10, y: 10, width: 40, height: 40),
+            color: color,
             strokeWidth: 4
         )
         let rendered = try AnnotationRenderer.render(base: base, annotations: [annotation])
-        let pixels = rgbaPixels(of: rendered)
-        // 边框中心：接近纯描边色（#0a84ff）。
-        assertSimilar(pixel(50, 20, in: pixels, width: 100), (10.0 / 255.0, 132.0 / 255.0, 1.0, 1.0))
-        // 内部填充：白底 × alpha 0.06。
-        assertSimilar(pixel(50, 50, in: pixels, width: 100), (0.9463, 0.9536, 1.0, 1.0), accuracy: 0.03)
-        // 外部：保持白底。
-        assertSimilar(pixel(5, 5, in: pixels, width: 100), (1, 1, 1, 1))
+        let before = rgbaPixels(of: base)
+        let after = rgbaPixels(of: rendered)
+        // 四条边的中心应显示描边色。
+        let expected = (color.r, color.g, color.b, color.a)
+        for (x, y) in [(30, 10), (30, 50), (10, 30), (50, 30)] {
+            assertSimilar(pixel(x, y, in: after, width: 60), expected)
+        }
+        // 描边以外的原图像素（矩形内部及外部）必须逐字节不变。
+        for y in 0..<60 {
+            for x in 0..<60 {
+                let interior = (12..<48).contains(x) && (12..<48).contains(y)
+                let exterior = !(8..<52).contains(x) || !(8..<52).contains(y)
+                if interior || exterior {
+                    let offset = (y * 60 + x) * 4
+                    #expect(after[offset..<offset + 4] == before[offset..<offset + 4])
+                }
+            }
+        }
     }
 
     @Test func rectangleStackingOrderTakesEffect() throws {
