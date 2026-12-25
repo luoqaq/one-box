@@ -110,6 +110,32 @@ public enum HotKeySpec: Equatable, Sendable {
         keyCode: 21
     )!
 
+    public static let captionsDefault = HotKeySpec.chord(modifiers: [
+        ModifierKey(kind: .control, side: .either), ModifierKey(kind: .option, side: .either),
+    ], keyCode: 37)
+
+    /// Chords also match when extra modifiers are held. Check subsets, independent of recording order.
+    public func overlaps(_ other: HotKeySpec) -> Bool {
+        func subset(_ lhs: [ModifierKey], _ rhs: [ModifierKey]) -> Bool {
+            var remaining = rhs
+            for key in lhs.sorted(by: { $0.side != .either && $1.side == .either }) {
+                guard let index = remaining.firstIndex(where: { key.matches($0) || $0.matches(key) }) else { return false }
+                remaining.remove(at: index)
+            }
+            return true
+        }
+        switch (self, other) {
+        case let (.chord(a, code), .chord(b, otherCode)):
+            return code == otherCode && (subset(a, b) || subset(b, a))
+        // A modifiers-only binding fires as soon as the chord's modifiers go down.
+        case let (.modifiersOnly(a), .chord(b, _)), let (.chord(b, _), .modifiersOnly(a)):
+            return subset(a, b)
+        case let (.modifiersOnly(a), .modifiersOnly(b)): return subset(a, b) || subset(b, a)
+        case let (.doubleTap(a), .doubleTap(b)): return a.matches(b) || b.matches(a)
+        default: return false
+        }
+    }
+
     /// 默认：⌃⌥C
     public static let colorPickerDefault = makeChord(
         modifiers: [

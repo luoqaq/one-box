@@ -1,0 +1,285 @@
+import Foundation
+import Testing
+@testable import LiveCaptions
+
+private final class StubRun: CaptionRun {
+    var emit: (CaptionEvent) -> Void = { _ in }
+    var language: CaptionLanguage?
+    var submitted: [CaptionSegment] = []
+    var stops = 0
+    func start(language: CaptionLanguage, send: @escaping (CaptionEvent) -> Void) {
+        self.language = language
+        emit = send
+        emit(.ready)
+    }
+    func translate(_ segment: CaptionSegment) { submitted.append(segment) }
+    func stop() { stops += 1 }
+}
+
+@MainActor
+private final class Rig {
+    var runs: [StubRun] = []
+    let defaults = UserDefaults(suiteName: "captions-" + UUID().uuidString)!
+    lazy var session = CaptionSession(defaults: defaults) { [unowned self] in
+        let run = StubRun()
+        self.runs.append(run)
+        return run
+    }
+    func drain() async {
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+    }
+}
+
+@MainActor
+struct CaptionSessionTests {
+    @Test func ignoresLegacyChineseDirection() async throws {
+        let rig = Rig()
+        rig.defaults.set("zh-CN", forKey: "captions.language")
+        rig.defaults.set(false, forKey: "captions.originals")
+        let session = rig.session
+        #expect(session.language == .english && !session.originals)
+        session.play()
+        await rig.drain()
+        #expect(rig.runs.first?.language == .english)
+        session.pause()
+        session.play()
+        #expect(rig.runs.last?.language == .english)
+        session.stop()
+    }
+
+    @Test func pauseResumeAndLateWork() async throws {
+        let rig = Rig(), session = rig.session
+        #expect(session.language == .english && session.originals && !session.active)
+        #expect(rig.runs.isEmpty)
+        session.play()
+        session.play()
+        #expect(rig.runs.count == 1)
+        let first = try #require(rig.runs.first)
+        first.emit(.hypothesis("Yes! Hel", 1, false))
+        await rig.drain()
+        #expect(session.status == "翻译中")
+        #expect(session.draft.contains("Hel") && session.frozen == "Yes!")
+        session.originals = false
+        #expect(session.draft.isEmpty && session.frozen.isEmpty)
+        #expect(session.status == "翻译中" && first.submitted.count == 1)
+        first.emit(.translated(12345, "不匹配"))
+        await rig.drain()
+        #expect(session.pairs.isEmpty)
+        first.emit(.translated(1, "是！"))
+        await rig.drain()
+        #expect(session.status == "识别中" && session.pairs.first?.translation == "是！")
+        session.originals = true
+        #expect(session.draft.contains("Hel") && session.pairs.first?.source == "Yes!")
+        first.emit(.hypothesis("Yes! Hello.", 2, true))
+        await rig.drain()
+        session.pause()
+        #expect(first.stops == 1 && session.draft.isEmpty && session.pairs.count == 1)
+        first.emit(.translated(2, "迟到"))
+        #expect(session.phase == .paused && rig.runs.count == 1)
+        session.play()
+        let second = try #require(rig.runs.last)
+        await rig.drain()
+        #expect(second.language == .english && second.submitted.isEmpty)
+        #expect(session.pairs.count == 1 && session.pairs.last?.translation == "是！")
+        #expect(session.language == .english && session.phase == .running)
+        session.stop()
+        rig.runs.last?.emit(.failure(.disconnected))
+        await rig.drain()
+        #expect(session.phase == .stopped && session.pairs.isEmpty)
+        #expect(rig.runs.allSatisfy { $0.stops == 1 })
+    }
+
+    @Test func readingKeepsNewestGroupInPlaceWhileEarlierTranslationsArrive() async throws {
+        let rig = Rig(), session = rig.session
+        session.play()
+        let run = try #require(rig.runs.first)
+        run.emit(.hypothesis("One! Two! Three! New", 1, false))
+        await rig.drain()
+        #expect(session.reading.current?.source == "New" && session.reading.previous?.source == "Three!")
+        let id = session.reading.previous?.id
+        session.originals = false
+        for i in 1...3 {
+            run.emit(.translated(i, String(i)))
+            await rig.drain()
+            #expect(session.reading.previous?.id == id && session.reading.current?.translation == "")
+        }
+        #expect(session.reading.previous?.translation == "3")
+        session.originals = true
+        run.emit(.hypothesis("One! Two! Three! New sentence.", 2, true))
+        await rig.drain()
+        #expect(session.reading.previous?.id == id && session.reading.current?.source == "New sentence.")
+        run.emit(.translated(4, "新句子。"))
+        await rig.drain()
+        #expect(session.reading.previous?.id == id && session.reading.current?.translation == "新句子。")
+        session.stop()
+        #expect(session.reading.current == nil && session.reading.previous == nil)
+    }
+
+    @Test func completePairsInOrderAndClearOnLock() async throws {
+        let rig = Rig(), session = rig.session
+        session.play()
+        let run = try #require(rig.runs.first)
+        run.emit(.hypothesis("One! Two! Three!", 1, true))
+        await rig.drain()
+        #expect(run.submitted.count == 1)
+        for id in 1...3 {
+            run.emit(.translated(id, String(id)))
+            await rig.drain()
+        }
+        #expect(session.pairs.map(\.source) == ["Two!", "Three!"])
+        #expect(session.pairs.map(\.translation) == ["2", "3"])
+        session.pause(clear: true)
+        #expect(session.pairs.isEmpty && session.phase == .paused && run.stops == 1)
+    }
+
+    @Test(arguments: [CaptionError.permission, .disconnected])
+    func captureLossDiscardsQueuedWorkUntilManualRestart(_ error: CaptionError) async throws {
+        let rig = Rig(), session = rig.session
+        session.play()
+        let run = try #require(rig.runs.first)
+        run.emit(.hypothesis("One! Two! Three! More", 1, false))
+        run.emit(.translated(1, "一"))
+        await rig.drain()
+        #expect(run.submitted.count == 2 && session.pairs.count == 1)
+        #expect(!session.frozen.isEmpty && !session.draft.isEmpty)
+        run.emit(.failure(error))
+        run.emit(.translated(2, "二"))
+        run.emit(.hypothesis("Late!", 2, true))
+        await rig.drain()
+        #expect(session.phase == .error(error) && !session.active && run.stops == 1)
+        #expect(session.pairs.isEmpty && session.draft.isEmpty && session.frozen.isEmpty)
+        #expect(run.submitted.count == 2 && rig.runs.count == 1)
+        session.play()
+        let fresh = try #require(rig.runs.last)
+        run.emit(.failure(error))
+        fresh.emit(.hypothesis("Fresh!", 1, true))
+        await rig.drain()
+        #expect(session.phase == .running && fresh.language == .english)
+        #expect(fresh.submitted.map(\.source) == ["Fresh!"])
+        session.stop()
+    }
+
+    @Test func errorsAreRetryableAndBacklogBounded() async {
+        let rig = Rig(), session = rig.session
+        session.play()
+        rig.runs.last?.emit(.failure(.permission))
+        await rig.drain()
+        #expect(session.phase == .error(.permission))
+        session.play()
+        rig.runs.last?.emit(.hypothesis("A! B! C! D! E!", 1, true))
+        await rig.drain()
+        #expect(session.phase == .error(.overloaded))
+        #expect(rig.runs.allSatisfy { $0.stops == 1 })
+    }
+
+    @Test func authorizationTimeoutDoesNotImplyDisconnectionOrStartOnLateGrant() async {
+        let first = StubRun(), second = StubRun()
+        var queue = [first, second]
+        let session = CaptionSession(defaults: UserDefaults(suiteName: UUID().uuidString)!, connectionWait: 0) {
+            queue.removeFirst()
+        }
+        session.play()
+        first.emit(.authorizing)
+        for _ in 0..<3 { await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } } }
+        #expect(session.status == "等待超时")
+        #expect(first.stops == 1 && !session.active)
+        first.emit(.ready)
+        await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
+        #expect(!session.active)
+        session.play()
+        await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
+        #expect(session.phase == .running && second.stops == 0)
+        session.stop()
+    }
+
+    @Test func cancelDuringAuthorization() async {
+        let rig = Rig(), session = rig.session
+        session.play()
+        rig.runs.first?.emit(.authorizing)
+        await rig.drain()
+        #expect(session.phase == .authorizing)
+        session.stop()
+        rig.runs.first?.emit(.ready)
+        rig.runs.first?.emit(.hypothesis("Late!", 0, true))
+        await rig.drain()
+        #expect(session.phase == .stopped && session.pairs.isEmpty)
+        #expect(rig.runs.first?.stops == 1)
+    }
+
+    @Test func followsStablePhrasesThenFreezesWholeSentence() async throws {
+        let rig = Rig(), session = rig.session
+        session.play()
+        let run = try #require(rig.runs.first)
+        run.emit(.hypothesis("To get together with friends", 0, false))
+        run.emit(.hypothesis("To get together with friends and", 1.3, false))
+        await rig.drain()
+        #expect(run.submitted.map(\.source) == ["To get together with friends"])
+        run.emit(.translated(1, "与朋友相聚"))
+        run.emit(.hypothesis("To get together with friends and share our favorite food", 2, false))
+        run.emit(.hypothesis("To get together with friends and share our favorite food before", 2.3, false))
+        await rig.drain()
+        #expect(session.pairs.isEmpty && session.draftTranslation == "与朋友相聚")
+        #expect(run.submitted.last?.source == "and share our favorite food")
+        run.emit(.translated(2, "分享美食"))
+        await rig.drain()
+        session.originals = false
+        #expect(session.draft.isEmpty && session.draftTranslation == "与朋友相聚，分享美食")
+        run.emit(.hypothesis("To get together with friends and share our favorite food before class.", 3, true))
+        await rig.drain()
+        #expect(session.finalizingTranslation == "与朋友相聚，分享美食" && session.frozen.isEmpty)
+        run.emit(.translated(3, "课前和朋友相聚，分享美食。"))
+        run.emit(.translated(1, "旧译文"))
+        await rig.drain()
+        #expect(session.pairs.map(\.translation) == ["课前和朋友相聚，分享美食。"])
+        #expect(session.draftTranslation.isEmpty && session.finalizingTranslation.isEmpty)
+        session.stop()
+    }
+
+    @Test func correctedPrefixAndLatePreviewCannotReplaceFinalOrNextSentence() async throws {
+        let rig = Rig(), session = rig.session
+        session.play()
+        let run = try #require(rig.runs.first)
+        run.emit(.hypothesis("We are learning computer science", 0, false))
+        run.emit(.hypothesis("We are learning computer science today", 2, false))
+        run.emit(.hypothesis("We are teaching computer science today. New", 3, false))
+        await rig.drain()
+        #expect(run.submitted.count == 1)
+        run.emit(.translated(1, "旧稿"))
+        await rig.drain()
+        #expect(session.draftTranslation.isEmpty && session.finalizingTranslation.isEmpty)
+        #expect(run.submitted.count == 2 && session.draft == "New")
+        run.emit(.translated(2, "今天我们教授计算机科学。"))
+        await rig.drain()
+        #expect(session.pairs.count == 1 && session.draft == "New")
+        session.pause(clear: true)
+        #expect(session.draftTranslation.isEmpty && session.pairs.isEmpty)
+    }
+
+    @Test func preservesNegationWithSubjectAtLongBoundary() {
+        var split = Segmenter()
+        let start = "We want to send the message that computer science itself is not about programming"
+        let parts = split.update(start + " it's not about Python", at: 1, final: false)
+        #expect(parts == [start])
+        #expect(split.draft.trimmingCharacters(in: .whitespaces) == "it's not about Python")
+    }
+
+    @Test func avoidsUnsafePrefixes() {
+        for text in ["We know this is not true", "You will need 32 bits here", "If you look very carefully at", "Even now, if you have the answer already", "We are learning computer science"] {
+            var split = Segmenter()
+            _ = split.update(text, at: 0, final: false)
+            #expect(split.preview(after: "", previous: text, at: 2) == nil)
+        }
+    }
+
+    @Test func segmentation() {
+        var split = Segmenter()
+        #expect(split.update("It costs 3.14 dollars. Do", at: 1, final: false) == ["It costs 3.14 dollars."])
+        #expect(split.update("It costs 3.14 dollars. Don't", at: 2, final: true) == ["Don't"])
+        #expect(split.update("请打开 PS, 然后检查 API", at: 3, final: false).isEmpty)
+        #expect(split.update("请打开 PS, 然后检查 API 再运行 DOC", at: 8, final: true) == ["请打开 PS, 然后检查 API 再运行 DOC"])
+        #expect(split.update("Computer science", at: 1, final: false).isEmpty)
+        let sentences = split.update("Computer science itself is not about prog", at: 5, final: false)
+        #expect(sentences.isEmpty && split.draft.contains("is not about"))
+        #expect(split.preview(after: "", previous: split.draft, at: 5) == nil)
+    }
+}

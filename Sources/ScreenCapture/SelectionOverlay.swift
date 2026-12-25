@@ -16,6 +16,33 @@ enum OverlayCompletion {
     case failed(String)
 }
 
+@MainActor
+final class OCRCopyButton: NSButton {
+    private var restore: Task<Void, Never>?
+    override var alignmentRectInsets: NSEdgeInsets { NSEdgeInsets() }
+
+    func copyAll(_ text: String, write: (String) -> Bool) {
+        resetFeedback()
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, write(text) else { return }
+        show("已复制 ✓", color: .systemMint)
+        restore = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(1400)) } catch { return }
+            self?.resetFeedback()
+        }
+    }
+
+    func resetFeedback() {
+        restore?.cancel()
+        restore = nil
+        show("复制全部文字", color: .white)
+    }
+
+    private func show(_ text: String, color: NSColor) {
+        attributedTitle = NSAttributedString(string: text, attributes: [
+            .font: NSFont.systemFont(ofSize: 11, weight: .medium), .foregroundColor: color])
+    }
+}
+
 /// 全屏选区 + 贴图标注控制器（支持全屏定格后选区调整与标注双套操作并行）。
 @MainActor
 final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
@@ -323,7 +350,7 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
             if event.keyCode == 53 { exitOCR(); return nil }
             if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "c" {
                 if let text = ocrOverlays.first(where: { $0.hasActiveTextSelection })?.selectedText, !text.isEmpty {
-                    copyOCRText(text)
+                    Self.copyOCRText(text, to: .general)
                 }
                 return nil
             }
@@ -765,7 +792,7 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
         let frame = DockPopoverLayout.popoverFrame(
             anchor: anchorGlobal,
             size: size,
-            screen: screen?.frame ?? anchorGlobal
+            screen: screen?.visibleFrame ?? anchorGlobal
         )
         place(popover, origin: frame.origin, size: frame.size)
     }
@@ -816,7 +843,7 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
         let frame = DockPopoverLayout.popoverFrame(
             anchor: anchorGlobal,
             size: size,
-            screen: screen?.frame ?? anchorGlobal
+            screen: screen?.visibleFrame ?? anchorGlobal
         )
         place(popover, origin: frame.origin, size: frame.size)
         activePopover = popover
@@ -837,11 +864,12 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
         return global.contains(globalPoint)
     }
 
-    private func copyOCRText(_ text: String) {
-        let pasteboard = NSPasteboard.general
+    @discardableResult
+    static func copyOCRText(_ text: String, to pasteboard: NSPasteboard) -> Bool {
         pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
+        guard pasteboard.setString(text, forType: .string) else { return false }
         pasteboard.setString("1", forType: NSPasteboard.PasteboardType(OneBoxPasteboardMarker.type))
+        return true
     }
 
     private func exitOCR() {
@@ -913,9 +941,9 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
         }
     }
 
-    @objc func copyAllOCRTapped(_ sender: NSButton) {
-        guard ocrActive, !ocrText.isEmpty else { return }
-        copyOCRText(ocrText)
+    @objc func copyAllOCRTapped(_ sender: OCRCopyButton) {
+        guard ocrActive else { return }
+        sender.copyAll(ocrText) { Self.copyOCRText($0, to: .general) }
     }
 
     // MARK: - 鼠标：选区与标注并行路由
@@ -1347,16 +1375,15 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
     // MARK: - chrome 布局
 
     private func layoutChrome() {
-        guard let selection = selectionRect else {
+        if let selection = selectionRect, !dragActive {
+            ensureToolDock()
+            layoutToolDock(selection: selection)
+        } else {
             toolDock?.isHidden = true
-            return
         }
-        guard !dragActive else {
-            toolDock?.isHidden = true
-            return
+        for window in windows {
+            window.updateToolbarLevel(visible: toolDock?.window === window && toolDock?.isHidden == false)
         }
-        ensureToolDock()
-        layoutToolDock(selection: selection)
     }
 
     private func ensureToolDock() {
@@ -1375,42 +1402,13 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
 
     private func layoutToolDock(selection: CGRect) {
         guard let dock = toolDock else { return }
-        let size = dock.fittingSize
-        placeDock(dock, selection: selection, size: size)
-    }
-
-    /// 优先选区底部外侧右对齐；底部不够则翻到顶部外侧；都不够则贴选区底部内侧。
-    /// 全屏录屏预览时改为选区内底部居中，避免贴边出屏。
-    private func placeDock(_ dock: NSView, selection: CGRect, size: CGSize) {
-        let width = max(size.width, 1)
-        let height = max(size.height, 1)
-        if isLiveMode, recordingScope == .fullscreen {
-            place(
-                dock,
-                origin: CGPoint(x: selection.midX - width / 2, y: selection.minY + 16),
-                size: CGSize(width: width, height: height)
-            )
-            return
-        }
         let screens = NSScreen.screens
-        let hostScreen = screens.first {
-            $0.frame.contains(CGPoint(x: selection.midX, y: selection.midY))
-        } ?? screens.first { $0.frame.intersects(selection) }
-        var origin = CGPoint(x: selection.maxX - width, y: selection.minY - 10 - height)
-        if let screen = hostScreen {
-            if origin.y < screen.frame.minY + 6 {
-                let topY = selection.maxY + 10
-                if topY + height <= screen.frame.maxY - 6 {
-                    origin.y = topY
-                } else {
-                    origin.y = selection.minY + 10
-                }
-            }
-            origin.x = min(origin.x, screen.frame.maxX - width - 6)
-            origin.x = max(origin.x, screen.frame.minX + 6)
-            origin.y = max(screen.frame.minY + 6, min(origin.y, screen.frame.maxY - height - 6))
-        }
-        place(dock, origin: origin, size: CGSize(width: width, height: height))
+        guard let screen = screens.first(where: { $0.frame.contains(CGPoint(x: selection.midX, y: selection.midY)) })
+                ?? screens.first(where: { $0.frame.intersects(selection) }) else { return }
+        let frame = DockPopoverLayout.toolbarFrame(selection: selection, size: dock.fittingSize,
+                                                    visible: screen.visibleFrame,
+                                                    fullscreen: isLiveMode && recordingScope == .fullscreen)
+        place(dock, origin: frame.origin, size: frame.size)
     }
 
     private func place(_ view: NSView, origin: CGPoint, size: CGSize) {
@@ -1852,7 +1850,6 @@ final class OverlayWindow: NSPanel {
             backing: .buffered,
             defer: false
         )
-        level = .screenSaver
         isOpaque = false
         backgroundColor = .clear
         isReleasedWhenClosed = false
@@ -1869,6 +1866,14 @@ final class OverlayWindow: NSPanel {
             .stationary,
             .ignoresCycle,
         ]
+    }
+
+    // isFloatingPanel sets the level to .floating. Only lift the screen hosting the
+    // visible toolbar, above the Dock but below the menu bar and popup windows.
+    func updateToolbarLevel(visible: Bool) {
+        let aboveDock = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.dockWindow)) + 1)
+        let desired: NSWindow.Level = visible ? aboveDock : .floating
+        if level != desired { level = desired }
     }
 
     override var canBecomeKey: Bool { true }
@@ -1979,7 +1984,7 @@ final class AnnotateToolDock: NSStackView {
     private var ocrButton: DockItemButton?
     private var undoButton: DockItemButton?
     private var redoButton: DockItemButton?
-    private var copyAllButton: NSButton?
+    private var copyAllButton: OCRCopyButton?
     private var ocrStatus: NSTextField?
     private var transientStatus: NSTextField?
     private var transientGeneration = 0
@@ -2163,10 +2168,9 @@ final class AnnotateToolDock: NSStackView {
         addArrangedSubview(confirm)
 
         // 动态区：OCR 状态与「复制全部文字」、临时提示
-        let copy = DockButton(title: "复制全部文字", target: target, action: #selector(SelectionOverlayController.copyAllOCRTapped(_:)))
+        let copy = OCRCopyButton(title: "", target: target, action: #selector(SelectionOverlayController.copyAllOCRTapped(_:)))
         copy.isBordered = false
-        copy.font = .systemFont(ofSize: 11, weight: .medium)
-        copy.contentTintColor = .white
+        copy.resetFeedback()
         copy.heightAnchor.constraint(equalToConstant: DockItemButton.height).isActive = true
         copy.widthAnchor.constraint(equalToConstant: ceil(copy.intrinsicContentSize.width) + 14).isActive = true
         copy.isHidden = true
@@ -2207,6 +2211,7 @@ final class AnnotateToolDock: NSStackView {
 
     func setOCR(active: Bool, status: String?, canCopy: Bool) {
         ocrButton?.isSelected = active
+        copyAllButton?.resetFeedback()
         copyAllButton?.isHidden = !canCopy
         ocrStatus?.stringValue = status ?? ""
         ocrStatus?.isHidden = status == nil

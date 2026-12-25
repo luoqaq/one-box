@@ -38,7 +38,7 @@ public final class ToolRegistry: ObservableObject {
                 merged[tool.id] = s
             } else {
                 merged[tool.id] = ToolRuntimeState(
-                    enabled: false, pinned: false,
+                    enabled: tool.id == "captions", pinned: false,
                     order: (merged.values.map(\.order).max() ?? 0) + 1, uses: 0
                 )
             }
@@ -265,6 +265,14 @@ public final class ToolRegistry: ObservableObject {
                 bgHex: "#af52de1a",
                 runtimeLabel: "热键待命",
                 memoryLabel: "<1 MB（取色时加载）"
+            ),
+            ToolDescriptor(
+                id: "captions", name: "实时字幕",
+                desc: "在本机识别英语系统声音，翻译为简体中文", category: .efficiency,
+                keywords: "字幕 CC captions shishizimu zm 翻译", defaultShortcut: "⌃⌥L",
+                hotkeyID: "captions", destination: .captions, isInstalled: true,
+                iconID: "text", fgHex: "#247d88", bgHex: "#247d881c",
+                runtimeLabel: "点击播放才听取声音", memoryLabel: "本地模型按需加载"
             ),
         ]
     }

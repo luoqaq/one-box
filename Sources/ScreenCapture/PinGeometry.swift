@@ -162,8 +162,21 @@ public enum RecordingScope: String, CaseIterable, Sendable {
     }
 }
 
-/// 工具栏二层弹层的落位：默认在锚点下方展开，下方出屏时翻到上方，整体夹进屏幕。
+/// 工具栏及二层弹层在当前显示器的可用区域内落位。
 public enum DockPopoverLayout {
+    static func toolbarFrame(selection: CGRect, size: CGSize, visible: CGRect, fullscreen: Bool) -> CGRect {
+        let safe = visible.insetBy(dx: 6, dy: 6)
+        let x = fullscreen ? selection.midX - size.width / 2 : selection.maxX - size.width
+        var y = fullscreen ? selection.minY + 16 : selection.minY - 10 - size.height
+        if !fullscreen && y < safe.minY {
+            let above = selection.maxY + 10
+            y = above + size.height <= safe.maxY ? above : selection.minY + 10
+        }
+        return CGRect(x: max(safe.minX, min(x, safe.maxX - size.width)),
+                      y: max(safe.minY, min(y, safe.maxY - size.height)),
+                      width: size.width, height: size.height)
+    }
+
     public static func popoverFrame(
         anchor: CGRect,
         size: CGSize,
