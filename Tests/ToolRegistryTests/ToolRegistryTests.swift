@@ -21,7 +21,7 @@ struct ToolRegistryTests {
         #expect(registry.isEnabled("clipboard"))
         #expect(registry.isEnabled("screenshots"))
         #expect(!registry.isEnabled("color-picker"))
-        #expect(registry.builtinTools.map(\.id) == ["clipboard", "screenshots", "disk-cleanup", "color-picker"])
+        #expect(registry.builtinTools.map(\.id) == ["clipboard", "screenshots", "computer-manager", "color-picker"])
         #expect(registry.enabledCount == 2)
         #expect(registry.disabledCount == 2)
     }

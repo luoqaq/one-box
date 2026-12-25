@@ -21,7 +21,7 @@ final class WindowRouter {
     private var launcherPanel: NSPanel?
     private var clipboardWindow: NSWindow?
     private var screenshotsWindow: NSWindow?
-    private var diskCleanupWindow: NSWindow?
+    private var computerManagerWindow: NSWindow?
     private let screenshotShelf = ScreenshotShelf()
     private let pinManager = PinWindowManager()
     private let recordingHUD = RecordingHUDController()
@@ -35,7 +35,7 @@ final class WindowRouter {
     var onWorkbenchVisibilityChanged: (Bool) -> Void = { _ in }
 
     var hasVisibleWorkbenchWindow: Bool {
-        [clipboardWindow, screenshotsWindow, diskCleanupWindow].contains { $0?.isVisible == true }
+        [clipboardWindow, screenshotsWindow, computerManagerWindow].contains { $0?.isVisible == true }
     }
 
     var onToggleToolEnabled: (String) -> Void = { _ in }
@@ -78,7 +78,7 @@ final class WindowRouter {
     }
 
     func applyAppearance(_ appearance: NSAppearance?) {
-        for window in [menuBarPanel, launcherPanel, clipboardWindow, screenshotsWindow, diskCleanupWindow].compactMap({ $0 }) {
+        for window in [menuBarPanel, launcherPanel, clipboardWindow, screenshotsWindow, computerManagerWindow].compactMap({ $0 }) {
             window.appearance = appearance
             window.contentView?.needsDisplay = true
         }
@@ -323,8 +323,8 @@ final class WindowRouter {
             startSelectionCapture()
         case .colorPicker:
             startColorPick()
-        case .diskCleanup:
-            showDiskCleanupWindow()
+        case .computerManager:
+            showComputerManagerWindow()
         case .settings:
             showSettings()
         }
@@ -406,20 +406,20 @@ final class WindowRouter {
         model.reloadCaptures()
     }
 
-    private func showDiskCleanupWindow() {
-        let window = diskCleanupWindow ?? makeWorkbenchWindow()
-        if diskCleanupWindow == nil {
+    private func showComputerManagerWindow() {
+        let window = computerManagerWindow ?? makeWorkbenchWindow()
+        if computerManagerWindow == nil {
             window.styleMask.insert(.resizable)
             window.minSize = NSSize(width: 920, height: 600)
             window.setContentSize(NSSize(width: 1100, height: 720))
             window.center()
-            window.contentView = NSHostingView(rootView: DiskCleanupWorkbenchView(
+            window.contentView = NSHostingView(rootView: ComputerManagerWorkbenchView(
                 onBack: { [weak self, weak window] in window?.orderOut(nil); self?.showLauncher() },
                 onClose: { [weak self, weak window] in self?.closeWorkbenchWindow(window) }
             ))
         }
-        diskCleanupWindow = window
-        model.registry.registerUse("disk-cleanup")
+        computerManagerWindow = window
+        model.registry.registerUse("computer-manager")
         show(window)
     }
 

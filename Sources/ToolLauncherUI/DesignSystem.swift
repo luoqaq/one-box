@@ -300,6 +300,7 @@ public struct OBIcon: View {
         case clipboard, camera, eyedropper, text, qrcode, folder, layout
         case pin, power, copy, link, code, lines
         case undo, redo, plus, minus, check, warning, keyboard
+        case computer
         case grid, sun, moon, storage, trash, save, share, mosaic
         case arrowUpRight, rect, typeT, close, refresh, image
     }
@@ -348,6 +349,7 @@ public struct OBIcon: View {
         case .check: return "checkmark"
         case .warning: return "exclamationmark.triangle"
         case .keyboard: return "keyboard"
+        case .computer: return "desktopcomputer"
         case .grid: return "square.grid.2x2"
         case .sun: return "sun.max"
         case .moon: return "moon"

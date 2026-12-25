@@ -261,9 +261,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         captureItem.target = self
         menu.addItem(captureItem)
 
-        let diskItem = NSMenuItem(title: "磁盘清理", action: #selector(menuOpenDiskCleanup), keyEquivalent: "")
-        diskItem.target = self
-        menu.addItem(diskItem)
+        let managerItem = NSMenuItem(title: "电脑管家", action: #selector(menuOpenComputerManager), keyEquivalent: "")
+        managerItem.target = self
+        menu.addItem(managerItem)
 
         menu.addItem(.separator())
 
@@ -293,10 +293,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         router.startSelectionCapture()
     }
 
-    @objc private func menuOpenDiskCleanup() {
+    @objc private func menuOpenComputerManager() {
         router.hideMenuBarPopover()
         router.hideLauncher()
-        router.open(.diskCleanup)
+        router.open(.computerManager)
     }
 
     @objc private func menuOpenSettings() {

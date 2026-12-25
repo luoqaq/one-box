@@ -21,6 +21,10 @@ public final class ToolRegistry: ObservableObject {
            let decoded = try? JSONDecoder().decode([String: ToolRuntimeState].self, from: data) {
             loaded = decoded
         }
+        // 旧「磁盘清理」工具升级为「电脑管家」，保留启用/置顶/使用次数。
+        if let legacy = loaded.removeValue(forKey: "disk-cleanup"), loaded["computer-manager"] == nil {
+            loaded["computer-manager"] = legacy
+        }
         if loaded.isEmpty {
             // 首次启动默认值：两个闭环工具启用 + 置顶；取色器默认未启用。
             loaded["clipboard"] = ToolRuntimeState(enabled: true, pinned: true, order: 1, uses: 0)
@@ -242,11 +246,11 @@ public final class ToolRegistry: ObservableObject {
                 memoryLabel: "<1 MB（打开画布时加载）"
             ),
             ToolDescriptor(
-                id: "disk-cleanup", name: "磁盘清理",
-                desc: "查看磁盘占用、开发产物与本机内存", category: .system,
-                keywords: "disk storage cleanup cpql 磁盘 清理 空间 内存",
-                defaultShortcut: nil, destination: .diskCleanup, isInstalled: true,
-                iconID: "storage", fgHex: "#d17636", bgHex: "#d176361c",
+                id: "computer-manager", name: "电脑管家",
+                desc: "磁盘清理、本机内存查看与防休眠开关", category: .system,
+                keywords: "computer manager dngj dn gj diannao guanjia 电脑 管家 电脑管家 磁盘 清理 空间 内存 防休眠 disk storage cleanup caffeinate fxm",
+                defaultShortcut: nil, destination: .computerManager, isInstalled: true,
+                iconID: "computer", fgHex: "#d17636", bgHex: "#d176361c",
                 runtimeLabel: "按需扫描", memoryLabel: "按需加载"
             ),
             ToolDescriptor(

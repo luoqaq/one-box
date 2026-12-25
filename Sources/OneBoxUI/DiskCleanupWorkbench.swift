@@ -428,8 +428,14 @@ final class DiskCleanupModel: ObservableObject {
 
 // MARK: - 工作台外壳
 
-public struct DiskCleanupWorkbenchView: View {
+public struct ComputerManagerWorkbenchView: View {
+    enum Section: String, CaseIterable {
+        case diskCleanup = "磁盘清理"
+        case antiSleep = "防休眠"
+    }
+
     @StateObject private var model = DiskCleanupModel()
+    @State private var section: Section = .diskCleanup
     private let onBack: () -> Void
     private let onClose: () -> Void
 
@@ -441,28 +447,31 @@ public struct DiskCleanupWorkbenchView: View {
     public var body: some View {
         ToolWorkbenchShell {
             VStack(spacing: 0) {
-                ToolTopbar(title: "磁盘清理", onBack: onBack, onClose: onClose) {
-                    KeepAwakeCapsule(awake: model.awake) { model.setAwake(!model.awake) }
-                    ScanTopbarButton(scanning: model.scanning, disabled: model.scanning || model.roots.isEmpty) {
-                        model.scan()
-                    }
-                    if !model.scanning && !model.selectedCandidates.isEmpty {
-                        OBButton(title: "确认清理（\(model.selectedCandidates.count)）", style: .primary, icon: .trash) {
-                            model.showReview = true
+                ToolTopbar(title: "电脑管家", onBack: onBack, onClose: onClose) {
+                    sectionSegment
+                    if section == .diskCleanup {
+                        ScanTopbarButton(scanning: model.scanning, disabled: model.scanning || model.roots.isEmpty) {
+                            model.scan()
                         }
-                        .help("预计可释放 \(obBytes(model.selectedEstimatedBytes))，核对后移入废纸篓")
+                        if !model.scanning && !model.selectedCandidates.isEmpty {
+                            OBButton(title: "确认清理（\(model.selectedCandidates.count)）", style: .primary, icon: .trash) {
+                                model.showReview = true
+                            }
+                            .help("预计可释放 \(obBytes(model.selectedEstimatedBytes))，核对后移入废纸篓")
+                        }
                     }
                 }
-                subtitleBar
-                navTabs
-                Divider().overlay(OB.hairline)
-                ScrollView {
-                    tabContent
-                        .padding(.horizontal, 24)
-                        .padding(.vertical, 18)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                switch section {
+                case .diskCleanup:
+                    diskCleanupContent
+                case .antiSleep:
+                    ScrollView {
+                        AntiSleepTab(model: model)
+                            .padding(.horizontal, 24)
+                            .padding(.vertical, 18)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
-                statusFooter
             }
         }
         .sheet(isPresented: $model.showReview) {
@@ -481,6 +490,46 @@ public struct DiskCleanupWorkbenchView: View {
                         }
                     }
             }
+        }
+    }
+
+    private var sectionSegment: some View {
+        HStack(spacing: 2) {
+            ForEach(Section.allCases, id: \.self) { item in
+                Button { section = item } label: {
+                    Text(item.rawValue)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(section == item ? OB.ink : OB.ink3)
+                        .padding(.horizontal, 12)
+                        .frame(height: 24)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(section == item ? OB.segActiveSurface : Color.clear)
+                                .shadow(color: section == item ? OB.hairline : .clear, radius: 1, x: 0, y: 1)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(2)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(OB.surfaceSubtle)
+        )
+    }
+
+    private var diskCleanupContent: some View {
+        VStack(spacing: 0) {
+            subtitleBar
+            navTabs
+            Divider().overlay(OB.hairline)
+            ScrollView {
+                tabContent
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 18)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            statusFooter
         }
     }
 
@@ -594,40 +643,42 @@ public struct DiskCleanupWorkbenchView: View {
     }
 }
 
-// MARK: - 防休眠胶囊（原型 .awake：开启时暖黄高亮）
+// MARK: - 防休眠（电脑管家二级页）
 
-private struct KeepAwakeCapsule: View {
-    let awake: Bool
-    let action: () -> Void
+private struct AntiSleepTab: View {
+    @ObservedObject var model: DiskCleanupModel
 
     var body: some View {
-        Button(action: action) {
-            HStack(spacing: 6) {
-                Image(systemName: "sun.max")
-                    .font(.system(size: 11, weight: .medium))
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .firstTextBaseline) {
                 Text("防休眠")
-                    .font(.system(size: 11, weight: .semibold))
-                Capsule()
-                    .fill(awake ? Color(hex: 0xb58618) : Color(hex: 0xc7cfdb))
-                    .frame(width: 26, height: 15)
-                    .overlay(alignment: awake ? .trailing : .leading) {
-                        Circle()
-                            .fill(Color.white)
-                            .shadow(color: .black.opacity(0.2), radius: 1, x: 0, y: 1)
-                            .frame(width: 11, height: 11)
-                            .padding(2)
-                    }
-                Text(awake ? "已开启" : "关闭")
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: 15, weight: .semibold))
+                Spacer()
+                OBBadge(text: model.awake ? "已开启" : "未开启", tone: model.awake ? .good : .neutral)
             }
-            .foregroundColor(awake ? Color(hex: 0x6d510e) : OB.ink2)
-            .padding(.horizontal, 8)
-            .frame(height: 28)
-            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(awake ? Color(hex: 0xfff2ca) : Color.clear))
-            .contentShape(Rectangle())
+            Text("开启后阻止 Mac 空闲休眠与显示器休眠，便于本机任务和界面操作持续运行。仅本次 App 会话有效，退出 OneBox 时自动释放。")
+                .font(.system(size: 12))
+                .foregroundColor(OB.ink2)
+                .fixedSize(horizontal: false, vertical: true)
+            SettingsCard {
+                SettingsRow(
+                    title: "防休眠开关",
+                    desc: model.awake ? "已持有电源断言，空闲不会进入系统或显示器休眠" : "当前未持有电源断言，系统会按节能设置休眠"
+                ) {
+                    OBToggle(isOn: model.awake) { model.setAwake(!model.awake) }
+                }
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                Text("说明")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(OB.ink2)
+                Text("• 屏幕熄灭后不锁屏：需在「系统设置 → 锁定屏幕」把「显示器关闭后需要密码」设为「从不」。")
+                Text("• 手动锁屏（⌃⌘Q）或合盖仍会锁定或休眠，不受此开关影响。")
+                Text("• 开启期间显示器保持点亮，耗电与屏幕损耗高于按空闲熄屏。")
+            }
+            .font(.system(size: 11.5))
+            .foregroundColor(OB.ink3)
         }
-        .buttonStyle(.plain)
-        .help("防止 Mac 自动休眠，仅本次 App 会话有效，退出时自动释放")
     }
 }
 
