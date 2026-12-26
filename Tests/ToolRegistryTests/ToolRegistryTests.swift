@@ -5,14 +5,16 @@ import ToolRegistry
 
 /// ToolRegistry 测试：搜索命中（含拼音简拼）、置顶/排序/启用语义、持久化。
 @MainActor
-struct ToolRegistryTests {
+final class ToolRegistryTests {
+    // Swift Testing 为每个测试创建独立实例。
+    private let suite = "toolregistry-tests-\(UUID().uuidString)"
 
-    /// 每个测试独立 UserDefaults，避免污染用户状态。
     private func makeDefaults() -> UserDefaults {
-        let name = "toolregistry-tests-\(UUID().uuidString)"
-        let d = UserDefaults(suiteName: name)!
-        d.removePersistentDomain(forName: name)
-        return d
+        UserDefaults(suiteName: suite)!
+    }
+
+    deinit {
+        UserDefaults.standard.removePersistentDomain(forName: suite)
     }
 
     @Test("首次启动默认启用两个闭环工具并置顶")
@@ -24,6 +26,18 @@ struct ToolRegistryTests {
         #expect(registry.builtinTools.map(\.id) == ["clipboard", "screenshots", "computer-manager", "color-picker"])
         #expect(registry.enabledCount == 2)
         #expect(registry.disabledCount == 2)
+    }
+
+    @Test("电脑管家保留旧工具状态，可通过防休眠找到入口")
+    func computerManagerMigration() throws {
+        let defaults = makeDefaults()
+        let legacy = ToolRuntimeState(enabled: true, pinned: true, order: 3, uses: 7)
+        defaults.set(try JSONEncoder().encode(["disk-cleanup": legacy]), forKey: "onebox.tools.runtime-state.v1")
+        let registry = ToolRegistry(defaults: defaults)
+        #expect(registry.search("防休眠").map(\.id) == ["computer-manager"])
+        #expect(registry.tool(id: "computer-manager")?.destination == .computerManager)
+        #expect(registry.states["computer-manager"] == legacy)
+        #expect(registry.states["disk-cleanup"] == nil)
     }
 
     @Test("拼音简拼与全拼搜索命中")
@@ -90,9 +104,7 @@ struct ToolRegistryTests {
 
     @Test("使用次数与状态持久化到 UserDefaults")
     func persistence() {
-        let suite = "toolregistry-persist-\(UUID().uuidString)"
-        let d = UserDefaults(suiteName: suite)!
-        d.removePersistentDomain(forName: suite)
+        let d = makeDefaults()
 
         let first = ToolRegistry(defaults: d)
         first.togglePinned("color-picker")

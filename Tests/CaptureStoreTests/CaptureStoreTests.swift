@@ -6,11 +6,15 @@ import Testing
 @testable import CaptureStore
 
 /// CaptureStore 测试：插入、列表、删除、清理与文件同步。
-struct CaptureStoreTests {
+final class CaptureStoreTests {
+    private let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("ob-cap-tests-\(UUID().uuidString)", isDirectory: true)
+
+    deinit {
+        try? FileManager.default.removeItem(at: dir)
+    }
 
     private func makeStore() throws -> CaptureStore {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ob-cap-tests-\(UUID().uuidString)", isDirectory: true)
         return try CaptureStore(directory: dir)
     }
 

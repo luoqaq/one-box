@@ -6,11 +6,15 @@ import Testing
 @testable import ClipboardStore
 
 /// ClipboardStore 测试：文本/图片插入、去重、删除、清理策略与文件同步。
-struct ClipboardStoreTests {
+final class ClipboardStoreTests {
+    private let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("ob-clip-tests-\(UUID().uuidString)", isDirectory: true)
+
+    deinit {
+        try? FileManager.default.removeItem(at: dir)
+    }
 
     private func makeStore() throws -> ClipboardStore {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ob-clip-tests-\(UUID().uuidString)", isDirectory: true)
         return try ClipboardStore(directory: dir)
     }
 
