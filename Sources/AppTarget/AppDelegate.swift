@@ -1,4 +1,5 @@
 import AppKit
+import LiveCaptions
 import Combine
 import ToolRegistry
 import OneBoxUI
@@ -414,6 +415,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         router?.captions.close()
+        LocalTranslation.shutdown()
         router?.shutdownRecording()
         model.clipboardService.stop()
         // 防休眠断言随 App 会话结束兜底释放。

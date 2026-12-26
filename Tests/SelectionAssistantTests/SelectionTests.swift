@@ -50,3 +50,10 @@ import SelectionAssistant
     reopened.restore("com.citrolabs.ego.lite")
     #expect(scope.allows("com.citrolabs.ego.lite"))
 }
+
+@Test func multilingualTranslation() {
+    for text in ["Chris Hemsworth e Anthony Mackie trocando de lugar.", "お元気ですか", "안녕하세요", "Привет", "مرحبا", "Ça va ?"] {
+        #expect(Selection(text, allowSearch: false)?.translate == true)
+    }
+    #expect(Selection("纯中文内容。", allowSearch: true)?.translate == false)
+}

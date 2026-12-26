@@ -1,4 +1,5 @@
 import AppKit
+import LiveCaptions
 import SwiftUI
 import SelectionAssistant
 import OneBoxUI
@@ -26,6 +27,7 @@ final class SelectionController {
             if let activation { NSWorkspace.shared.notificationCenter.removeObserver(activation) }
             monitor = nil; local = nil; activation = nil
             dismiss()
+            LocalTranslation.releaseIdleModel()
             return
         }
         monitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp, .rightMouseDown, .scrollWheel, .keyDown]) { [weak self] event in

@@ -10,8 +10,8 @@ public struct Selection: Sendable {
         guard !value.isEmpty, value.count <= 500,
               value.range(of: #"(?i)^(?:\w+://|www\.|\S+@\S+\.|(?:let|var|const|func|def|import)\s+)|[{}]|=>|=="#, options: .regularExpression) == nil else { return nil }
         let letters = value.unicodeScalars.filter { CharacterSet.letters.contains($0) }
-        let english = letters.filter { (65...90).contains($0.value) || (97...122).contains($0.value) }
-        translate = !english.isEmpty && english.count * 2 > letters.count
+        // Hy-MT infers the source language. Skip Han-only selections, but allow kana and Hangul.
+        translate = value.range(of: #"[\p{L}&&[^\p{Han}]]"#, options: .regularExpression) != nil
         search = allowSearch && !letters.isEmpty && value.count <= 100 && value != "." && value != ".."
         guard translate || search else { return nil }
         text = value

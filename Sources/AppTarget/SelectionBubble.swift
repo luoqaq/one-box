@@ -1,12 +1,9 @@
 import AppKit
 import SwiftUI
-import Translation
+import LiveCaptions
 import ClipboardHistory
 import SelectionAssistant
 import OneBoxUI
-
-private let english = Locale.Language(identifier: "en")
-private let chinese = Locale.Language(identifier: "zh-Hans")
 
 struct SelectionSettings: View {
     static let searchKey = "selection.search"
@@ -15,9 +12,7 @@ struct SelectionSettings: View {
     @State private var running = [String: String]()
     @AppStorage(searchKey) private var search = false
     @State private var trusted = AccessibilityPermission.isTrusted
-    @State private var configuration: TranslationSession.Configuration?
-    @State private var status = "检查语言包…"
-    @State private var needsDownload = false
+    @State private var available = LocalTranslation.available
 
     static func allowed(_ id: String) -> Bool {
         SelectionScope().allows(id)
@@ -70,20 +65,14 @@ struct SelectionSettings: View {
                 }
             }
         } footer: {
-            Text("默认在各应用中生效。拖选或双击可读取的英文正文，最多 500 字。跳过密码框和输入区域。")
+            Text("默认在各应用中生效。拖选或双击可读取的外文正文，最多 500 字。跳过密码框和输入区域。")
         }
     }
 
-    private func check() async {
+    private func check() {
         refreshApps()
         trusted = AccessibilityPermission.isTrusted
-        let available = await LanguageAvailability().status(from: english, to: chinese)
-        needsDownload = available == .supported
-        switch available {
-        case .installed: status = "语言包已就绪，可离线翻译"
-        case .supported: status = "首次使用需下载系统语言包"
-        default: status = "当前系统不支持此语言对"
-        }
+        available = LocalTranslation.available
     }
 
     var body: some View {
@@ -99,16 +88,10 @@ struct SelectionSettings: View {
                         }
                     }
                 }
-                HStack {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("英语 → 简体中文")
-                        Text(status).font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    if needsDownload {
-                        Button("准备语言包") { configuration = .init(source: english, target: chinese) }
-                            .disabled(configuration != nil)
-                    }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("自动识别 → 简体中文")
+                    Text(available ? "本机 Hy-MT3 · 点击翻译时加载，无需语言包" : "未找到 Hy-MT3 模型或运行程序，请检查本机模型目录。")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
             exclusions
@@ -119,13 +102,8 @@ struct SelectionSettings: View {
             }
         }
         .formStyle(.grouped).toggleStyle(.switch).frame(width: 450, height: 446)
-        .task { await check() }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in Task { await check() } }
-        .translationTask(configuration) { session in
-            do { try await session.prepareTranslation(); await check() }
-            catch { status = "语言包未就绪，请重试" }
-            configuration = nil
-        }
+        .onAppear { check() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in check() }
     }
 }
 
@@ -153,10 +131,9 @@ struct SelectionBubble: View {
     let resize: (CGSize) -> Void
     @Environment(\.colorScheme) private var scheme
     @State private var mode = Mode.bar
-    @State private var configuration: TranslationSession.Configuration?
     @State private var message = ""
     @State private var copied = false
-    private enum Mode { case bar, closeOptions, sites, checking, needsLanguage, translating, translated, failed }
+    private enum Mode { case bar, closeOptions, sites, missingModel, translating, translated, failed }
     private var accent: Color { scheme == .dark ? Color(red: 1, green: 0.85, blue: 0.34) : Color(red: 0.52, green: 0.32, blue: 0.02) }
 
     var body: some View {
@@ -179,35 +156,28 @@ struct SelectionBubble: View {
         .fixedSize()
         .onGeometryChange(for: CGSize.self) { $0.size } action: { resize($0) }
         .task(id: mode) {
-            guard mode == .checking else { return }
-            let availability = await LanguageAvailability().status(from: english, to: chinese)
-            guard !Task.isCancelled else { return }
-            if availability == .installed {
-                mode = .translating
-                configuration = .init(source: english, target: chinese)
-            } else {
-                message = availability == .supported ? "首次翻译需要下载系统语言包。" : "当前系统不支持英语到简体中文的翻译。"
-                mode = .needsLanguage
-            }
-        }
-        .translationTask(configuration) { session in
+            guard mode == .translating else { return }
             do {
-                let response = try await session.translate(item.text)
+                let result = try await LocalTranslation.shared.translate(item.text)
                 guard !Task.isCancelled else { return }
-                message = response.targetText
+                message = result
                 mode = .translated
             } catch {
                 guard !Task.isCancelled else { return }
-                message = "翻译未完成。请在划词助手中检查系统语言包。"
-                mode = .failed
+                if !LocalTranslation.available {
+                    message = "未找到本机 Hy-MT3 模型或运行程序。"
+                    mode = .missingModel
+                } else {
+                    message = "未能生成中文译文，请重试或选择一段更完整的文字。"
+                    mode = .failed
+                }
             }
-            configuration = nil
         }
     }
 
     private func translate() {
         hover(true)
-        mode = .checking
+        mode = .translating
     }
 
     private var bar: some View {
@@ -284,12 +254,12 @@ struct SelectionBubble: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Image(systemName: "translate").foregroundStyle(accent)
-                Text("英语 → 简体中文").font(.caption).foregroundStyle(.secondary)
+                Text("自动识别 → 简体中文").font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 close
             }
-            if mode == .translating || mode == .checking {
-                HStack { ProgressView().controlSize(.small); Text("正在翻译…") }.padding(.bottom, 8)
+            if mode == .translating {
+                HStack { ProgressView().controlSize(.small); Text("正在本机翻译…") }.padding(.bottom, 8)
             } else {
                 ViewThatFits(in: .vertical) {
                     translationText
@@ -297,7 +267,7 @@ struct SelectionBubble: View {
                 }.frame(maxHeight: 210)
                 HStack {
                     Spacer()
-                    if mode == .needsLanguage {
+                    if mode == .missingModel {
                         Button("打开划词助手") { dismiss(); openSettings() }
                     } else if mode == .failed { Button("重试", action: translate) }
                     else {

@@ -325,5 +325,5 @@ final class CaptionPreviewDelegate: NSObject, NSApplicationDelegate {
         captions.onClose = { NSApp.terminate(nil) }
         captions.show()
     }
-    func applicationWillTerminate(_ notification: Notification) { captions.stop() }
+    func applicationWillTerminate(_ notification: Notification) { captions.stop(); LocalTranslation.shutdown() }
 }
