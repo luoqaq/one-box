@@ -23,6 +23,8 @@ final class WindowRouter {
     private var launcherPanel: NSPanel?
     private var clipboardWindow: NSWindow?
     private var screenshotsWindow: NSWindow?
+    private var selectionClose: AnyCancellable?
+    private var selectionWindow: NSWindow?
     private var computerManagerWindow: NSWindow?
     private let screenshotShelf = ScreenshotShelf()
     private let pinManager = PinWindowManager()
@@ -37,7 +39,7 @@ final class WindowRouter {
     var onWorkbenchVisibilityChanged: (Bool) -> Void = { _ in }
 
     var hasVisibleWorkbenchWindow: Bool {
-        [clipboardWindow, screenshotsWindow, computerManagerWindow].contains { $0?.isVisible == true }
+        [clipboardWindow, screenshotsWindow, computerManagerWindow, selectionWindow].contains { $0?.isVisible == true }
     }
 
     var onToggleToolEnabled: (String) -> Void = { _ in }
@@ -80,7 +82,7 @@ final class WindowRouter {
     }
 
     func applyAppearance(_ appearance: NSAppearance?) {
-        for window in [menuBarPanel, launcherPanel, clipboardWindow, screenshotsWindow, computerManagerWindow].compactMap({ $0 }) {
+        for window in [menuBarPanel, launcherPanel, clipboardWindow, screenshotsWindow, computerManagerWindow, selectionWindow].compactMap({ $0 }) {
             window.appearance = appearance
             window.contentView?.needsDisplay = true
         }
@@ -327,6 +329,24 @@ final class WindowRouter {
             startColorPick()
         case .computerManager:
             showComputerManagerWindow()
+        case .selectionAssistant:
+            guard model.registry.isEnabled("selection") else { return }
+            let window = selectionWindow ?? NSWindow(contentRect: NSRect(x: 0, y: 0, width: 430, height: 390),
+                styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            if selectionWindow == nil {
+                window.title = "划词助手"
+                window.isReleasedWhenClosed = false
+                window.appearance = currentAppearance()
+                window.center()
+                selectionWindow = window
+                selectionClose = NotificationCenter.default.publisher(for: NSWindow.willCloseNotification, object: window)
+                    .receive(on: RunLoop.main).sink { [weak self] _ in
+                        guard let self else { return }
+                        self.onWorkbenchVisibilityChanged(self.hasVisibleWorkbenchWindow)
+                    }
+            }
+            window.contentView = NSHostingView(rootView: SelectionSettings())
+            show(window)
         case .captions:
             guard model.registry.isEnabled("captions") else { return }
             hideLauncher()

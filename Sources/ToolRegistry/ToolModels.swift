@@ -15,6 +15,7 @@ public enum ToolDestination: String, Codable, Sendable, Hashable {
     case capture
     case colorPicker
     case computerManager
+    case selectionAssistant
     case captions
     case settings
 }

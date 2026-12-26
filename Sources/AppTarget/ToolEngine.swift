@@ -9,13 +9,13 @@ import ClipboardHistory
 @MainActor
 final class ToolEngine {
     private let model: AppModel
-    private let openDestination: (ToolDestination) -> Void
     private var cancellables: Set<AnyCancellable> = []
+    private let selection = SelectionController()
     private var clipboardRunning = false
 
     init(model: AppModel, openDestination: @escaping (ToolDestination) -> Void) {
         self.model = model
-        self.openDestination = openDestination
+        selection.openSettings = { openDestination(.selectionAssistant) }
     }
 
     /// 订阅注册表状态：首次启动时按当前启用状态拉起各工具运行时。
@@ -23,6 +23,7 @@ final class ToolEngine {
         if model.registry.isEnabled("clipboard") {
             startClipboard()
         }
+        selection.setEnabled(model.registry.isEnabled("selection"))
         observeChanges()
     }
 
@@ -33,6 +34,7 @@ final class ToolEngine {
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 guard let self else { return }
+                self.selection.setEnabled(self.model.registry.isEnabled("selection"))
                 if self.model.registry.isEnabled("clipboard") {
                     if !self.clipboardRunning { self.startClipboard() }
                 } else if self.clipboardRunning {

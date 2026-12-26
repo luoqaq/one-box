@@ -9,6 +9,7 @@ let package = Package(
     ],
     targets: [
         .target(name: "HotKeys"),
+        .target(name: "SelectionAssistant"),
         .target(name: "LiveCaptions"),
         .target(name: "DiskCleanup"),
         .target(name: "ToolRegistry"),
@@ -37,6 +38,7 @@ let package = Package(
         .executableTarget(
             name: "AppTarget",
             dependencies: [
+                "SelectionAssistant",
                 "LiveCaptions",
                 "DiskCleanup",
                 "HotKeys",
@@ -51,6 +53,7 @@ let package = Package(
                 "ColorPicker",
             ]
         ),
+        .testTarget(name: "SelectionAssistantTests", dependencies: ["SelectionAssistant"]),
         .testTarget(name: "LiveCaptionsTests", dependencies: ["LiveCaptions"]),
         .testTarget(name: "ToolRegistryTests", dependencies: ["ToolRegistry"]),
         .testTarget(name: "HotKeysTests", dependencies: ["HotKeys"]),

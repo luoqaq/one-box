@@ -37,15 +37,25 @@ final class ToolRegistryTests {
         #expect(registry.states["disk-cleanup"] == nil)
     }
 
+    @Test func selectionIsIndependent() {
+        let registry = ToolRegistry(defaults: makeDefaults())
+        #expect(!registry.isEnabled("selection"))
+        #expect(registry.search("划词").first?.destination == .selectionAssistant)
+        registry.toggleEnabled("selection")
+        registry.toggleEnabled("captions")
+        #expect(registry.isEnabled("selection"))
+        #expect(!registry.isEnabled("captions"))
+    }
+
     @Test func builtins() {
         let registry = ToolRegistry(defaults: makeDefaults())
-        #expect(registry.builtinTools.map(\.id) == ["clipboard", "screenshots", "computer-manager", "color-picker", "captions"])
+        #expect(registry.builtinTools.map(\.id) == ["clipboard", "screenshots", "computer-manager", "color-picker", "selection", "captions"])
         #expect(registry.enabledCount == 3)
         #expect(registry.isEnabled("captions"))
         for query in ["实时字幕", "字幕", "CC", "cc"] {
             #expect(registry.search(query).map(\.id) == ["captions"])
         }
-        #expect(registry.disabledCount == 2)
+        #expect(registry.disabledCount == 3)
     }
 
     @Test func captionsMigrateIntoLauncherAndPopoverAndRespectDisable() throws {
@@ -120,7 +130,7 @@ final class ToolRegistryTests {
         let registry = ToolRegistry(defaults: makeDefaults())
         let disabled = registry.filteredTools(filter: .disabled, search: "", sortMode: .pinned, showInactive: true)
         #expect(disabled.allSatisfy { registry.availability(of: $0) == .disabled })
-        #expect(disabled.count == 2)
+        #expect(disabled.count == 3)
 
         let enabled = registry.filteredTools(filter: .enabled, search: "", sortMode: .frequent, showInactive: true)
         #expect(enabled.count == 3)

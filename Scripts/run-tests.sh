@@ -12,7 +12,7 @@ TEST_ROOT="$(cd "${TMPDIR:-/tmp}" && mktemp -d "$PWD/onebox-tests.XXXXXXXX")"
 trap 'rm -rf "$TEST_ROOT"' EXIT
 # 让 SwiftPM 创建的临时文件随测试包一起回收。
 export TMPDIR="$TEST_ROOT"
-MODULES=(DiskCleanup HotKeys ToolRegistry ClipboardStore CaptureStore ClipboardHistory Annotation ScreenCapture ColorPicker LiveCaptions)
+MODULES=(DiskCleanup HotKeys ToolRegistry ClipboardStore CaptureStore ClipboardHistory Annotation ScreenCapture ColorPicker LiveCaptions SelectionAssistant)
 
 mkdir -p "$TEST_ROOT/Sources" "$TEST_ROOT/Tests"
 
@@ -32,7 +32,9 @@ let package = Package(
     platforms: [.macOS("15.2")],
     targets: [
         .target(name: "HotKeys"),
+        .target(name: "SelectionAssistant"),
         .target(name: "LiveCaptions"),
+        .testTarget(name: "SelectionAssistantTests", dependencies: ["SelectionAssistant"]),
         .testTarget(name: "LiveCaptionsTests", dependencies: ["LiveCaptions"]),
         .target(name: "DiskCleanup"),
         .target(name: "ToolRegistry"),

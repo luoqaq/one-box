@@ -271,6 +271,14 @@ public final class ToolRegistry: ObservableObject {
                 memoryLabel: "<1 MB（取色时加载）"
             ),
             ToolDescriptor(
+                id: "selection", name: "划词助手",
+                desc: "浏览器选中文字，原地翻译或搜索", category: .efficiency,
+                keywords: "划词 翻译 搜索 huaci hc selection translate", defaultShortcut: nil,
+                destination: .selectionAssistant, isInstalled: true,
+                iconID: "selection", fgHex: "#98640a", bgHex: "#edb3211c",
+                runtimeLabel: "选中后显示", memoryLabel: "按需翻译"
+            ),
+            ToolDescriptor(
                 id: "captions", name: "实时字幕",
                 desc: "在本机识别英语系统声音，翻译为简体中文", category: .efficiency,
                 keywords: "字幕 CC captions shishizimu zm 翻译", defaultShortcut: "⌃⌥L",
