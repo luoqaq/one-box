@@ -135,7 +135,7 @@ struct SelectionShadow: View {
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        RoundedRectangle(cornerRadius: 13, style: .continuous)
+        RoundedRectangle(cornerRadius: 11, style: .continuous)
             .fill(.black.opacity(scheme == .dark ? 0.42 : 0.22))
             .shadow(color: .black.opacity(0.85), radius: 9, y: 5)
             .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
@@ -156,23 +156,24 @@ struct SelectionBubble: View {
     @State private var configuration: TranslationSession.Configuration?
     @State private var message = ""
     @State private var copied = false
-    private enum Mode { case bar, sites, checking, needsLanguage, translating, translated, failed }
+    private enum Mode { case bar, closeOptions, sites, checking, needsLanguage, translating, translated, failed }
     private var accent: Color { scheme == .dark ? Color(red: 1, green: 0.85, blue: 0.34) : Color(red: 0.52, green: 0.32, blue: 0.02) }
 
     var body: some View {
         Group {
             switch mode {
             case .bar: bar
+            case .closeOptions: closeOptions
             case .sites: sites
             default: result
             }
         }
         .buttonStyle(SelectionButtonStyle())
-        .font(.system(size: 13, weight: .medium))
+        .font(.system(size: 12, weight: .medium))
         .foregroundStyle(.primary)
         .focusEffectDisabled()
         .background {
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .fill(scheme == .dark ? Color(red: 0.17, green: 0.17, blue: 0.185) : Color.white)
         }
         .fixedSize()
@@ -213,23 +214,48 @@ struct SelectionBubble: View {
         HStack(spacing: 1) {
             if item.translate {
                 Button(action: translate) {
-                    HStack(spacing: 6) { Image(systemName: "translate").foregroundStyle(accent); Text("翻译") }
+                    HStack(spacing: 5) { Image(systemName: "translate").foregroundStyle(accent); Text("翻译") }
                 }
             }
             if item.search {
                 Button { hover(true); mode = .sites } label: {
-                    HStack(alignment: .center, spacing: 5) {
+                    HStack(alignment: .center, spacing: 4) {
                         Image(systemName: "magnifyingglass").foregroundStyle(accent)
                         Text("搜索")
-                        Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
-                            .frame(width: 11, height: 14, alignment: .center).accessibilityHidden(true)
+                        Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
+                            .frame(width: 10, height: 12, alignment: .center).accessibilityHidden(true)
                     }
                 }
             }
-        }.padding(4).onHover { if mode == .bar { hover($0) } }
+            Button { hover(true); mode = .closeOptions } label: {
+                Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary).frame(width: 12)
+            }
+            .accessibilityLabel("关闭选项")
+            .help("关闭本次浮窗或在当前应用中停用")
+        }.padding(3).onHover { if mode == .bar { hover($0) } }
         .contextMenu {
             Button("在「\(sourceName)」中关闭划词助手", action: excludeSource)
         }
+    }
+
+    private var closeOptions: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Button(action: dismiss) {
+                HStack(spacing: 7) {
+                    Image(systemName: "xmark").frame(width: 15).foregroundStyle(.secondary)
+                    Text("仅关闭这次")
+                    Spacer()
+                }
+            }
+            Button(action: excludeSource) {
+                HStack(spacing: 7) {
+                    Image(systemName: "eye.slash").frame(width: 15).foregroundStyle(.secondary)
+                    Text("在「\(sourceName)」中不再显示").lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 0)
+                }
+            }.help("在「\(sourceName)」中停用，可在划词助手设置中恢复")
+        }.frame(width: 222).padding(4)
     }
 
     private var sites: some View {
@@ -238,7 +264,7 @@ struct SelectionBubble: View {
                 Text(item.text).lineLimit(1).truncationMode(.middle).font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 close
-            }.padding(.leading, 9)
+            }.padding(.leading, 7)
             ForEach(Selection.Platform.allCases, id: \.self) { platform in
                 Button {
                     guard let url = item.url(for: platform), NSWorkspace.shared.open(url) else { NSSound.beep(); return }
@@ -247,15 +273,15 @@ struct SelectionBubble: View {
                     HStack { Text(platform.rawValue); Spacer(); Image(systemName: "arrow.up.right").font(.caption).foregroundStyle(.secondary) }
                 }
             }
-        }.frame(width: 176).padding(5)
+        }.frame(width: 160).padding(4)
     }
 
     private var close: some View {
-        Button(action: dismiss) { Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)) }.help("关闭")
+        Button(action: dismiss) { Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)) }.help("关闭")
     }
 
     private var result: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Image(systemName: "translate").foregroundStyle(accent)
                 Text("英语 → 简体中文").font(.caption).foregroundStyle(.secondary)
@@ -286,12 +312,12 @@ struct SelectionBubble: View {
                     }
                 }
             }
-        }.frame(width: 292).padding(12)
+        }.frame(width: 274).padding(10)
     }
 
     private var translationText: some View {
-        Text(message).font(.system(size: 16)).lineSpacing(4).textSelection(.enabled)
-            .fixedSize(horizontal: false, vertical: true).frame(width: 292, alignment: .leading)
+        Text(message).font(.system(size: 15)).lineSpacing(3).textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true).frame(width: 274, alignment: .leading)
     }
 }
 
@@ -301,8 +327,8 @@ private struct SelectionButtonStyle: ButtonStyle {
         let configuration: ButtonStyle.Configuration
         @State private var inside = false
         var body: some View {
-            configuration.label.padding(.horizontal, 9).frame(height: 29).contentShape(Rectangle())
-                .background(Color.primary.opacity(configuration.isPressed ? 0.14 : inside ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 8))
+            configuration.label.padding(.horizontal, 7).frame(height: 26).contentShape(Rectangle())
+                .background(Color.primary.opacity(configuration.isPressed ? 0.14 : inside ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 7))
                 .onHover { inside = $0 }
         }
     }
