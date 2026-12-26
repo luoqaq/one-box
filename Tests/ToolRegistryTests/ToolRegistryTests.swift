@@ -5,14 +5,16 @@ import ToolRegistry
 
 /// ToolRegistry 测试：搜索命中（含拼音简拼）、置顶/排序/启用语义、持久化。
 @MainActor
-struct ToolRegistryTests {
+final class ToolRegistryTests {
+    // Swift Testing 为每个测试创建独立实例。
+    private let suite = "toolregistry-tests-\(UUID().uuidString)"
 
-    /// 每个测试独立 UserDefaults，避免污染用户状态。
     private func makeDefaults() -> UserDefaults {
-        let name = "toolregistry-tests-\(UUID().uuidString)"
-        let d = UserDefaults(suiteName: name)!
-        d.removePersistentDomain(forName: name)
-        return d
+        UserDefaults(suiteName: suite)!
+    }
+
+    deinit {
+        UserDefaults.standard.removePersistentDomain(forName: suite)
     }
 
     @Test("首次启动启用字幕，保留原有两个置顶工具")
@@ -114,9 +116,7 @@ struct ToolRegistryTests {
 
     @Test("使用次数与状态持久化到 UserDefaults")
     func persistence() {
-        let suite = "toolregistry-persist-\(UUID().uuidString)"
-        let d = UserDefaults(suiteName: suite)!
-        d.removePersistentDomain(forName: suite)
+        let d = makeDefaults()
 
         let first = ToolRegistry(defaults: d)
         first.togglePinned("color-picker")

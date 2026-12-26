@@ -19,7 +19,13 @@ private final class StubRun: CaptionRun {
 @MainActor
 private final class Rig {
     var runs: [StubRun] = []
-    let defaults = UserDefaults(suiteName: "captions-" + UUID().uuidString)!
+    private let suite = "captions-" + UUID().uuidString
+    lazy var defaults = UserDefaults(suiteName: suite)!
+
+    deinit {
+        UserDefaults.standard.removePersistentDomain(forName: suite)
+    }
+
     lazy var session = CaptionSession(defaults: defaults) { [unowned self] in
         let run = StubRun()
         self.runs.append(run)
@@ -175,7 +181,9 @@ struct CaptionSessionTests {
     @Test func authorizationTimeoutDoesNotImplyDisconnectionOrStartOnLateGrant() async {
         let first = StubRun(), second = StubRun()
         var queue = [first, second]
-        let session = CaptionSession(defaults: UserDefaults(suiteName: UUID().uuidString)!, connectionWait: 0) {
+        let suite = "captions-" + UUID().uuidString
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let session = CaptionSession(defaults: UserDefaults(suiteName: suite)!, connectionWait: 0) {
             queue.removeFirst()
         }
         session.play()

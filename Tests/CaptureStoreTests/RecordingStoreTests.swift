@@ -3,18 +3,21 @@ import Testing
 @testable import CaptureStore
 
 /// RecordingStore 测试：入库、查询、删除、保留清理与文件同步。
-struct RecordingStoreTests {
+final class RecordingStoreTests {
+    private let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("ob-rec-tests-\(UUID().uuidString)", isDirectory: true)
+
+    deinit {
+        try? FileManager.default.removeItem(at: dir)
+    }
 
     private func makeStore() throws -> (RecordingStore, URL) {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ob-rec-tests-\(UUID().uuidString)", isDirectory: true)
         return (try RecordingStore(directory: dir), dir)
     }
 
     /// 写入一个占位 MP4 临时文件（内容非真实视频：首帧缩略图生成会失败并降级为 nil，不阻塞入库）。
     private func makeTempMP4(bytes: Int = 2048) throws -> URL {
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ob-rec-tmp-\(UUID().uuidString).mp4")
+        let url = dir.appendingPathComponent("ob-rec-tmp-\(UUID().uuidString).mp4")
         try Data(repeating: 0x42, count: bytes).write(to: url)
         return url
     }

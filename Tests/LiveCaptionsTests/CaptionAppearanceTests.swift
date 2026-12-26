@@ -4,7 +4,9 @@ import Testing
 
 struct CaptionAppearanceTests {
     @Test func independentSizesAndInksRoundTrip() {
-        let defaults = UserDefaults(suiteName: UUID().uuidString)!
+        let suite = "captions-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
         var style = CaptionAppearance(defaults: defaults)
         #expect(style == CaptionAppearance())
         style.englishSize = 13
