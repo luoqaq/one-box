@@ -11,12 +11,14 @@ import CaptureStore
 import ScreenCapture
 import Annotation
 import ColorPicker
+import LiveCaptions
 
 // MARK: - 窗口路由：管理工具箱面板、工作台窗口、设置与标注窗口
 
 @MainActor
 final class WindowRouter {
     let model: AppModel
+    let captions = CaptionPanelController()
     private var menuBarPanel: NSPanel?
     private var launcherPanel: NSPanel?
     private var clipboardWindow: NSWindow?
@@ -325,6 +327,11 @@ final class WindowRouter {
             startColorPick()
         case .computerManager:
             showComputerManagerWindow()
+        case .captions:
+            guard model.registry.isEnabled("captions") else { return }
+            hideLauncher()
+            hideMenuBarPopover()
+            captions.show()
         case .settings:
             showSettings()
         }

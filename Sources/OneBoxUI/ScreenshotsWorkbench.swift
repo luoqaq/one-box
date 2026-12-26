@@ -467,7 +467,7 @@ public struct ScreenshotsWorkbenchView: View {
                 SettingsCard {
                     SettingsRow(title: "区域截图快捷键", desc: "全局任意场景按下立即拉起全屏选区；框选后原地标注，对号复制") {
                         HotkeyButton(spec: model.settings.hotkeyCapture, onRecord: { spec in
-                            model.settings.setHotkey(spec, for: "capture")
+                            if let error = model.settings.setHotkey(spec, for: "capture") { return model.showToast(error) }
                             model.showToast("快捷键已更新")
                             if !AccessibilityPermission.isTrusted {
                                 _ = AccessibilityPermission.promptIfNeeded()

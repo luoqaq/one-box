@@ -290,7 +290,7 @@ public struct ClipboardWorkbenchView: View {
                     }
                     SettingsRow(title: "工具直达快捷键", desc: "任意应用中按下直接呼出剪贴板列表") {
                         HotkeyButton(spec: model.settings.hotkeyClipboard, onRecord: { spec in
-                            model.settings.setHotkey(spec, for: "clipboard")
+                            if let error = model.settings.setHotkey(spec, for: "clipboard") { return model.showToast(error) }
                             model.showToast("快捷键已更新")
                             if !AccessibilityPermission.isTrusted {
                                 _ = AccessibilityPermission.promptIfNeeded()

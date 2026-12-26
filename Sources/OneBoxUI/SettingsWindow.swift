@@ -6,6 +6,7 @@ import ToolRegistry
 
 public struct SettingsWindowView: View {
     @ObservedObject var model: AppModel
+    @ObservedObject private var registry: ToolRegistry
     let onBack: () -> Void
     let onClose: () -> Void
 
@@ -46,6 +47,7 @@ public struct SettingsWindowView: View {
         onClose: @escaping () -> Void
     ) {
         self.model = model
+        self.registry = model.registry
         self.onBack = onBack
         self.onClose = onClose
         _panel = State(initialValue: initialPanel)
@@ -167,17 +169,17 @@ public struct SettingsWindowView: View {
         VStack(alignment: .leading, spacing: 12) {
 
             SettingsCard {
-                ForEach(model.registry.builtinTools.filter(\.isInstalled)) { tool in
+                ForEach(registry.builtinTools.filter(\.isInstalled)) { tool in
                     PluginSettingsRow(
                         tool: tool,
-                        isEnabled: model.registry.isEnabled(tool.id),
+                        isEnabled: registry.isEnabled(tool.id),
                         hotkeyLabel: {
                             if let id = tool.hotkeyID {
                                 return model.settings.hotkey(for: id).display
                             }
                             return tool.defaultShortcut
                         }(),
-                        onToggle: { model.registry.toggleEnabled(tool.id) }
+                        onToggle: { registry.toggleEnabled(tool.id) }
                     )
                 }
             }
@@ -354,13 +356,17 @@ public struct SettingsWindowView: View {
                 SettingsRow(title: "屏幕取色", desc: "仅在启用取色工具时注册") {
                     hotkeyButton(for: "colorPicker", spec: model.settings.hotkeyColorPicker)
                 }
+                SettingsRow(title: "实时字幕", desc: model.settings.conflict(model.settings.hotkeyCaptions, for: "captions")
+                    .map { "与「\($0)」冲突，请重新录制" } ?? "仅呼出字幕窗，点播放才听取系统声音") {
+                    hotkeyButton(for: "captions", spec: model.settings.hotkeyCaptions)
+                }
             }
         }
     }
 
     private func hotkeyButton(for id: String, spec: HotKeySpec) -> some View {
         HotkeyButton(spec: spec, onRecord: { newSpec in
-            model.settings.setHotkey(newSpec, for: id)
+            if let error = model.settings.setHotkey(newSpec, for: id) { return model.showToast(error) }
             model.showToast("快捷键已更新")
             if !AccessibilityPermission.isTrusted {
                 _ = AccessibilityPermission.promptIfNeeded()

@@ -59,6 +59,7 @@ public final class AppSettings: ObservableObject {
     @Published public var hotkeyLauncher: HotKeySpec { didSet { defaults.set(encode(hotkeyLauncher), forKey: prefix + ".hotkey.launcher") } }
     @Published public var hotkeyClipboard: HotKeySpec { didSet { defaults.set(encode(hotkeyClipboard), forKey: prefix + ".hotkey.clipboard") } }
     @Published public var hotkeyCapture: HotKeySpec { didSet { defaults.set(encode(hotkeyCapture), forKey: prefix + ".hotkey.capture") } }
+    @Published public var hotkeyCaptions: HotKeySpec { didSet { defaults.set(encode(hotkeyCaptions), forKey: prefix + ".hotkey.captions") } }
     @Published public var hotkeyColorPicker: HotKeySpec { didSet { defaults.set(encode(hotkeyColorPicker), forKey: prefix + ".hotkey.colorPicker") } }
 
     @Published public var clipboardMaxRecords: Int { didSet { defaults.set(clipboardMaxRecords, forKey: prefix + ".clipboard.maxRecords") } }
@@ -83,6 +84,7 @@ public final class AppSettings: ObservableObject {
         hotkeyLauncher = Self.decode(defaults.data(forKey: prefix + ".hotkey.launcher")) ?? .launcherDefault
         hotkeyClipboard = Self.decode(defaults.data(forKey: prefix + ".hotkey.clipboard")) ?? .clipboardDefault
         hotkeyCapture = Self.decode(defaults.data(forKey: prefix + ".hotkey.capture")) ?? .captureDefault
+        hotkeyCaptions = Self.decode(defaults.data(forKey: prefix + ".hotkey.captions")) ?? .captionsDefault
         hotkeyColorPicker = Self.decode(defaults.data(forKey: prefix + ".hotkey.colorPicker")) ?? .colorPickerDefault
         clipboardMaxRecords = defaults.object(forKey: prefix + ".clipboard.maxRecords") as? Int ?? 500
         clipboardRetentionDays = defaults.object(forKey: prefix + ".clipboard.retentionDays") as? Int ?? 30
@@ -101,17 +103,27 @@ public final class AppSettings: ObservableObject {
         case "clipboard": return hotkeyClipboard
         case "capture": return hotkeyCapture
         case "colorPicker": return hotkeyColorPicker
+        case "captions": return hotkeyCaptions
         default: return hotkeyLauncher
         }
     }
 
-    public func setHotkey(_ spec: HotKeySpec, for id: String) {
+    public func conflict(_ spec: HotKeySpec, for id: String) -> String? {
+        let items = [("launcher", "工具箱"), ("clipboard", "剪贴板历史"), ("capture", "截图与标注"),
+                     ("colorPicker", "屏幕取色器"), ("captions", "实时字幕")]
+        return items.first { $0.0 != id && hotkey(for: $0.0).overlaps(spec) }?.1
+    }
+
+    public func setHotkey(_ spec: HotKeySpec, for id: String) -> String? {
+        if let name = conflict(spec, for: id) { return "快捷键与「\(name)」冲突，已保留原快捷键" }
         switch id {
         case "clipboard": hotkeyClipboard = spec
         case "capture": hotkeyCapture = spec
         case "colorPicker": hotkeyColorPicker = spec
+        case "captions": hotkeyCaptions = spec
         default: hotkeyLauncher = spec
         }
+        return nil
     }
 
     private func encode(_ spec: HotKeySpec) -> Data {

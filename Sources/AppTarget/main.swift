@@ -2,6 +2,10 @@ import AppKit
 
 // OneBox 应用入口：菜单栏常驻；Dock 可见性由 AppSettings.showInDock 决定（默认隐藏）。
 let app = NSApplication.shared
-let delegate: AppDelegate = MainActor.assumeIsolated { AppDelegate() }
+// The separately signed preview must never initialize the regular stores, clipboard or hotkeys.
+let delegate: NSApplicationDelegate = MainActor.assumeIsolated {
+    if Bundle.main.bundleIdentifier == "com.onebox.captions-preview" { return CaptionPreviewDelegate() }
+    return AppDelegate()
+}
 app.delegate = delegate
 app.run()

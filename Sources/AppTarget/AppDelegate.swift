@@ -18,6 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hotKeys: HotKeyCenter!
     private var toolEngine: ToolEngine!
     private var statusItem: NSStatusItem!
+    private var recordingTitle: String?
     private var cancellables: Set<AnyCancellable> = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -64,17 +65,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         syncHotkeys()
 
         setupStatusItem()
+        router.captions.onActivity = { [weak self] _ in
+            guard let self else { return }
+            self.applyRecordingStatus(self.recordingTitle)
+        }
         applyDockVisibility()
         applyThemeMode(model.settings.themeMode)
 
         // 偏好 / 工具启用变化时重注册热键。
-        model.settings.$hotkeyLauncher.dropFirst().sink { [weak self] _ in self?.syncHotkeys() }.store(in: &cancellables)
-        model.settings.$hotkeyClipboard.dropFirst().sink { [weak self] _ in self?.syncHotkeys() }.store(in: &cancellables)
-        model.settings.$hotkeyCapture.dropFirst().sink { [weak self] _ in self?.syncHotkeys() }.store(in: &cancellables)
-        model.settings.$hotkeyColorPicker.dropFirst().sink { [weak self] _ in self?.syncHotkeys() }.store(in: &cancellables)
+        model.settings.$hotkeyLauncher.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in self?.syncHotkeys() }.store(in: &cancellables)
+        model.settings.$hotkeyClipboard.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in self?.syncHotkeys() }.store(in: &cancellables)
+        model.settings.$hotkeyCapture.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in self?.syncHotkeys() }.store(in: &cancellables)
+        model.settings.$hotkeyColorPicker.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in self?.syncHotkeys() }.store(in: &cancellables)
+        model.settings.$hotkeyCaptions.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in self?.syncHotkeys() }.store(in: &cancellables)
         model.registry.$states.dropFirst().receive(on: RunLoop.main).sink { [weak self] states in
             guard let self else { return }
             self.syncHotkeys()
+            if states["captions"]?.enabled == false { self.router.captions.close() }
             if states["screenshots"]?.enabled == false {
                 self.router.screenshotToolDisabled()
             }
@@ -210,19 +217,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// 录制开始：状态项切换为红点 + 等宽计时；结束（nil）恢复叮当口袋图标。
     private func applyRecordingStatus(_ text: String?) {
+        recordingTitle = text
         guard let button = statusItem?.button else { return }
         if let text {
             statusItem.length = NSStatusItem.variableLength
             button.image = Self.recordingDotIcon()
             button.image?.isTemplate = false
             button.attributedTitle = NSAttributedString(
-                string: " \(text)",
+                string: " \(text)" + (router.captions.active ? " CC" : ""),
                 attributes: [
                     .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .bold),
                     .foregroundColor: NSColor(srgbRed: 239 / 255, green: 68 / 255, blue: 68 / 255, alpha: 1),
                 ]
             )
             button.toolTip = "OneBox 正在录屏，点击停止并保存"
+        } else if router.captions.active {
+            statusItem.length = NSStatusItem.variableLength
+            button.image = Self.menuBarIcon()
+            button.attributedTitle = NSAttributedString(string: " CC")
+            button.toolTip = "实时字幕使用中，右键可停止"
         } else {
             statusItem.length = NSStatusItem.squareLength
             button.image = Self.menuBarIcon()
@@ -253,6 +266,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         launcherItem.target = self
         menu.addItem(launcherItem)
 
+        if router.captions.active {
+            let stop = NSMenuItem(title: "停止实时字幕", action: #selector(stopCaptions), keyEquivalent: "")
+            stop.target = self
+            menu.addItem(stop)
+        }
+
         let clipboardItem = NSMenuItem(title: "剪贴板历史", action: #selector(menuOpenClipboard), keyEquivalent: "")
         clipboardItem.target = self
         menu.addItem(clipboardItem)
@@ -278,6 +297,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(quitItem)
         return menu
     }
+
+    @objc private func stopCaptions() { router.captions.stop() }
 
     @objc private func menuOpenLauncher() {
         router.hideLauncher()
@@ -333,6 +354,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             hotKeys.unregister(id: "colorPicker")
         }
 
+        // A previously customized shortcut takes precedence over the newly introduced default.
+        if model.registry.isEnabled("captions"), s.conflict(s.hotkeyCaptions, for: "captions") == nil {
+            hotKeys.register(id: "captions", spec: s.hotkeyCaptions)
+        } else {
+            hotKeys.unregister(id: "captions")
+        }
         _ = hotKeys.refreshAccessibility()
     }
 
@@ -349,6 +376,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if model.registry.isEnabled("screenshots") {
                 router.startSelectionCapture()
             }
+        case "captions":
+            router.open(.captions)
         case "colorPicker":
             if model.registry.isEnabled("color-picker") {
                 router.startColorPick()
@@ -384,6 +413,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        router?.captions.close()
         router?.shutdownRecording()
         model.clipboardService.stop()
         // 防休眠断言随 App 会话结束兜底释放。
