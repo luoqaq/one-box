@@ -272,7 +272,7 @@ public final class ToolRegistry: ObservableObject {
             ),
             ToolDescriptor(
                 id: "selection", name: "划词助手",
-                desc: "浏览器选中文字，原地翻译或搜索", category: .efficiency,
+                desc: "跨应用选中文字，原地翻译或搜索", category: .efficiency,
                 keywords: "划词 翻译 搜索 huaci hc selection translate", defaultShortcut: nil,
                 destination: .selectionAssistant, isInstalled: true,
                 iconID: "selection", fgHex: "#98640a", bgHex: "#edb3211c",

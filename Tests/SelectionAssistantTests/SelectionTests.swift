@@ -30,3 +30,23 @@ import SelectionAssistant
         #expect(screen.contains(frame))
     }
 }
+
+@Test func applicationExclusions() throws {
+    let suite = "SelectionScope-\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.set(false, forKey: "selection.safari")
+    let scope = SelectionScope(defaults: defaults)
+    #expect(!scope.allows("com.apple.Safari"))
+    #expect(scope.allows("com.google.Chrome"))
+    #expect(scope.allows("com.citrolabs.ego.lite"))
+    #expect(scope.allows("com.apple.Preview"))
+    #expect(!scope.allows("com.onebox.app"))
+    scope.exclude("com.citrolabs.ego.lite", name: "ego lite")
+    scope.restore("com.apple.Safari")
+    let reopened = SelectionScope(defaults: defaults)
+    #expect(!reopened.allows("com.citrolabs.ego.lite"))
+    #expect(reopened.allows("com.apple.Safari"))
+    reopened.restore("com.citrolabs.ego.lite")
+    #expect(scope.allows("com.citrolabs.ego.lite"))
+}

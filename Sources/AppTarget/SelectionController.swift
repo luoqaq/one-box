@@ -42,7 +42,7 @@ final class SelectionController {
         }
     }
 
-    private var browserPID: pid_t? {
+    private var sourcePID: pid_t? {
         guard let front = NSWorkspace.shared.frontmostApplication,
               let id = front.bundleIdentifier, SelectionSettings.allowed(id), AccessibilityPermission.isTrusted else { return nil }
         return front.processIdentifier
@@ -52,20 +52,20 @@ final class SelectionController {
         switch event.type {
         case .leftMouseDown:
             dismiss()
-            if let pid = browserPID, let point = event.cgEvent?.location { gesture = (pid, point) }
+            if let pid = sourcePID, let point = event.cgEvent?.location { gesture = (pid, point) }
         case .leftMouseUp:
             defer { gesture = nil }
-            guard let (pid, start) = gesture, pid == browserPID, let end = event.cgEvent?.location,
+            guard let (pid, start) = gesture, pid == sourcePID, let end = event.cgEvent?.location,
                   event.clickCount >= 2 || hypot(end.x - start.x, end.y - start.y) > 3 else { return }
             let anchor = NSEvent.mouseLocation
             let ticket = generation
             pending = Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(150))
-                guard !Task.isCancelled, let self, self.browserPID == pid else { return }
+                guard !Task.isCancelled, let self, self.sourcePID == pid else { return }
                 let text: String? = await withCheckedContinuation { continuation in
-                    self.queue.async { continuation.resume(returning: WebSelection.read(pid: pid, start: start, end: end)) }
+                    self.queue.async { continuation.resume(returning: AccessibleSelection.read(pid: pid, start: start, end: end)) }
                 }
-                guard !Task.isCancelled, self.generation == ticket, self.browserPID == pid, let text,
+                guard !Task.isCancelled, self.generation == ticket, self.sourcePID == pid, let text,
                       let selection = Selection(text, allowSearch: UserDefaults.standard.bool(forKey: SelectionSettings.searchKey)) else { return }
                 self.show(selection, at: anchor)
             }
@@ -75,7 +75,8 @@ final class SelectionController {
     }
 
     private func show(_ item: Selection, at anchor: CGPoint) {
-        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(anchor) }) else { return }
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(anchor) }),
+              let app = NSWorkspace.shared.frontmostApplication, let id = app.bundleIdentifier else { return }
         let window = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.isFloatingPanel = true
@@ -86,7 +87,11 @@ final class SelectionController {
         window.backgroundColor = .clear
         window.hasShadow = true
         panel = window
-        let content = SelectionBubble(item: item, openSettings: openSettings, dismiss: { [weak self] in self?.dismiss() },
+        let name = app.localizedName ?? id
+        let content = SelectionBubble(item: item, sourceName: name, excludeSource: { [weak self] in
+            SelectionScope().exclude(id, name: name)
+            self?.dismiss()
+        }, openSettings: openSettings, dismiss: { [weak self] in self?.dismiss() },
             hover: { [weak self] inside in self?.expireBar(paused: inside) },
             resize: { [weak window] size in
                 guard let window else { return }

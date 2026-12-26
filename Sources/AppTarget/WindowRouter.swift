@@ -331,7 +331,7 @@ final class WindowRouter {
             showComputerManagerWindow()
         case .selectionAssistant:
             guard model.registry.isEnabled("selection") else { return }
-            let window = selectionWindow ?? NSWindow(contentRect: NSRect(x: 0, y: 0, width: 430, height: 390),
+            let window = selectionWindow ?? NSWindow(contentRect: NSRect(x: 0, y: 0, width: 450, height: 446),
                 styleMask: [.titled, .closable], backing: .buffered, defer: false)
             if selectionWindow == nil {
                 window.title = "划词助手"

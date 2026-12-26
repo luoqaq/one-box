@@ -10,10 +10,9 @@ private let chinese = Locale.Language(identifier: "zh-Hans")
 
 struct SelectionSettings: View {
     static let searchKey = "selection.search"
-    private static let safariKey = "selection.safari"
-    private static let chromeKey = "selection.chrome"
-    @AppStorage(safariKey) private var safari = true
-    @AppStorage(chromeKey) private var chrome = true
+    private let scope = SelectionScope()
+    @State private var excluded = SelectionScope().excluded
+    @State private var running = [String: String]()
     @AppStorage(searchKey) private var search = false
     @State private var trusted = AccessibilityPermission.isTrusted
     @State private var configuration: TranslationSession.Configuration?
@@ -21,16 +20,62 @@ struct SelectionSettings: View {
     @State private var needsDownload = false
 
     static func allowed(_ id: String) -> Bool {
-        let key: String
-        switch id {
-        case "com.apple.Safari": key = safariKey
-        case "com.google.Chrome": key = chromeKey
-        default: return false
+        SelectionScope().allows(id)
+    }
+
+    private func refreshApps() {
+        excluded = scope.excluded
+        var apps = [String: String]()
+        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
+            if let id = app.bundleIdentifier, scope.allows(id) { apps[id] = app.localizedName ?? id }
         }
-        return UserDefaults.standard.object(forKey: key) as? Bool ?? true
+        running = apps
+    }
+
+    private func chooseApp() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.applicationBundle]
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.prompt = "排除应用"
+        guard panel.runModal() == .OK, let url = panel.url, let id = Bundle(url: url)?.bundleIdentifier,
+              scope.allows(id) else { return }
+        scope.exclude(id, name: url.deletingPathExtension().lastPathComponent)
+        refreshApps()
+    }
+
+    private var exclusions: some View {
+        Section {
+            HStack {
+                Text("不使用划词助手的应用")
+                Spacer()
+                Menu("添加应用") {
+                    ForEach(running.keys.sorted(by: { running[$0]! < running[$1]! }), id: \.self) { id in
+                        Button(running[id] ?? id) {
+                            scope.exclude(id, name: running[id] ?? id)
+                            refreshApps()
+                        }
+                    }
+                    Divider()
+                    Button("选择其他应用…", action: chooseApp)
+                }.fixedSize()
+            }
+            ForEach(excluded.keys.sorted(), id: \.self) { id in
+                HStack {
+                    if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
+                        Image(nsImage: NSWorkspace.shared.icon(forFile: url.path)).resizable().frame(width: 22, height: 22)
+                    }
+                    Text(excluded[id] ?? id).lineLimit(1).help(id)
+                    Spacer()
+                    Button("恢复") { scope.restore(id); refreshApps() }
+                }
+            }
+        } footer: {
+            Text("默认在各应用中生效。拖选或双击可读取的英文正文，最多 500 字。跳过密码框和输入区域。")
+        }
     }
 
     private func check() async {
+        refreshApps()
         trusted = AccessibilityPermission.isTrusted
         let available = await LanguageAvailability().status(from: english, to: chinese)
         needsDownload = available == .supported
@@ -66,17 +111,14 @@ struct SelectionSettings: View {
                     }
                 }
             }
-            Section("在以下浏览器的网页正文中拖选或双击英文（最多 500 字）") {
-                Toggle("Safari", isOn: $safari)
-                Toggle("Google Chrome", isOn: $chrome)
-            }
+            exclusions
             Section {
                 Toggle("划词搜索", isOn: $search)
             } footer: {
                 Text("选文在本机翻译，不保存。仅在点击搜索平台时，将关键词交给浏览器和该网站。")
             }
         }
-        .formStyle(.grouped).toggleStyle(.switch).frame(width: 430, height: 390)
+        .formStyle(.grouped).toggleStyle(.switch).frame(width: 450, height: 446)
         .task { await check() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in Task { await check() } }
         .translationTask(configuration) { session in
@@ -89,6 +131,8 @@ struct SelectionSettings: View {
 
 struct SelectionBubble: View {
     let item: Selection
+    let sourceName: String
+    let excludeSource: () -> Void
     let openSettings: () -> Void
     let dismiss: () -> Void
     let hover: (Bool) -> Void
@@ -165,6 +209,9 @@ struct SelectionBubble: View {
                 }
             }
         }.padding(4).onHover { if mode == .bar { hover($0) } }
+        .contextMenu {
+            Button("在「\(sourceName)」中关闭划词助手", action: excludeSource)
+        }
     }
 
     private var sites: some View {
