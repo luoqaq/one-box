@@ -85,7 +85,24 @@ final class SelectionController {
         window.hidesOnDeactivate = false
         window.isOpaque = false
         window.backgroundColor = .clear
-        window.hasShadow = true
+        window.hasShadow = false
+        let shadow = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        shadow.isReleasedWhenClosed = false
+        shadow.isOpaque = false
+        shadow.backgroundColor = .clear
+        shadow.hasShadow = false
+        shadow.hidesOnDeactivate = false
+        shadow.ignoresMouseEvents = true
+        shadow.collectionBehavior = window.collectionBehavior
+        shadow.level = window.level
+        let shadowView = NSHostingView(rootView: SelectionShadow())
+        shadowView.sizingOptions = []
+        shadow.contentView = shadowView
+        let layout: (CGSize) -> Void = { [weak window, weak shadow] size in
+            let frame = Selection.frame(size: size, anchor: anchor, visible: screen.visibleFrame)
+            window?.setFrame(frame, display: true)
+            shadow?.setFrame(frame.insetBy(dx: -SelectionShadow.inset, dy: -SelectionShadow.inset), display: true)
+        }
         panel = window
         let name = app.localizedName ?? id
         let content = SelectionBubble(item: item, sourceName: name, excludeSource: { [weak self] in
@@ -93,17 +110,14 @@ final class SelectionController {
             self?.dismiss()
         }, openSettings: openSettings, dismiss: { [weak self] in self?.dismiss() },
             hover: { [weak self] inside in self?.expireBar(paused: inside) },
-            resize: { [weak window] size in
-                guard let window else { return }
-                window.setFrame(Selection.frame(size: size, anchor: anchor, visible: screen.visibleFrame), display: true)
-                window.invalidateShadow()
-            })
+            resize: layout)
         let host = NSHostingView(rootView: content)
         let size = host.fittingSize
         host.sizingOptions = []
         window.contentView = host
-        window.setFrame(Selection.frame(size: size, anchor: anchor, visible: screen.visibleFrame), display: true)
+        layout(size)
         window.orderFrontRegardless()
+        window.addChildWindow(shadow, ordered: .below)
         expireBar(paused: false)
     }
 
@@ -121,6 +135,10 @@ final class SelectionController {
         gesture = nil
         pending?.cancel(); pending = nil
         expiry?.cancel(); expiry = nil
+        for child in panel?.childWindows ?? [] {
+            panel?.removeChildWindow(child)
+            child.orderOut(nil)
+        }
         panel?.orderOut(nil)
         panel?.contentView = nil
         panel = nil

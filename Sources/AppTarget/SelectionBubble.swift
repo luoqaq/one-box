@@ -129,6 +129,20 @@ struct SelectionSettings: View {
     }
 }
 
+/// A separate, click-through surface lets the shadow extend beyond the interactive panel.
+struct SelectionShadow: View {
+    static let inset: CGFloat = 26
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: 13, style: .continuous)
+            .fill(.black.opacity(scheme == .dark ? 0.42 : 0.22))
+            .shadow(color: .black.opacity(0.85), radius: 9, y: 5)
+            .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
+            .padding(Self.inset + 1)
+    }
+}
+
 struct SelectionBubble: View {
     let item: Selection
     let sourceName: String
@@ -156,7 +170,11 @@ struct SelectionBubble: View {
         .buttonStyle(SelectionButtonStyle())
         .font(.system(size: 13, weight: .medium))
         .foregroundStyle(.primary)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .focusEffectDisabled()
+        .background {
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .fill(scheme == .dark ? Color(red: 0.17, green: 0.17, blue: 0.185) : Color.white)
+        }
         .fixedSize()
         .onGeometryChange(for: CGSize.self) { $0.size } action: { resize($0) }
         .task(id: mode) {
