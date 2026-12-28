@@ -189,7 +189,7 @@ final class CaptionReadingView: NSView {
         let priority = prior.filter { unread($0, at: time) }
         let desired = height(style: style, originals: originals, width: bounds.width) - (originals ? 48 : 27) - 14
         let layout = CaptionViewport(size: bounds.size, english: enMin, chinese: zhMin, desired: desired,
-                                     unread: priority.count, scrolling: scrollOffset > 0)
+                                     unread: priority.count, scrolling: scrollOffset > 0, hasHistory: !prior.isEmpty)
         let side = layout.sideWidth > 0
         let gap = layout.gap, row = layout.rowHeight, capacity = layout.capacity
         let candidates = prior.filter { !layout.compact || !$0.translation.isEmpty }
@@ -198,8 +198,9 @@ final class CaptionReadingView: NSView {
         for item in candidates.reversed().dropFirst(skip) where selected.count < capacity {
             if !selected.contains(where: { $0.id == item.id }) { selected.append(item) }
         }
-        selected.sort { $0.id > $1.id }
-        waiting = (priority.count > capacity || side) && scrollOffset == 0
+        let selectedIDs = Set(selected.map(\.id))
+        selected = prior.reversed().filter { selectedIDs.contains($0.id) }
+        waiting = priority.count > capacity && scrollOffset == 0
         let count = selected.count
         let rowSpace = CGFloat(count) * (row + 4) - 4
         let available = count == 0 || side ? bounds.height : bounds.height - rowSpace - gap
@@ -208,15 +209,16 @@ final class CaptionReadingView: NSView {
         let w = max(1, focusWidth - 14)
         let enHeight = originals ? min(h, max(enMin, min(rows(en, count: w < 540 ? 3 : 2), h - zhMin - gap))) : 0
         let zhHeight = max(0, h - enHeight - (originals ? gap : 0))
+        let animateLines = animateText && focus.frame.size == NSSize(width: focusWidth, height: h)
         focus.frame = NSRect(x: 0, y: bounds.height - h, width: focusWidth, height: h)
         english.frame = NSRect(x: 14, y: h - enHeight, width: w, height: enHeight)
         chinese.frame = NSRect(x: 14, y: 0, width: w, height: zhHeight)
         marker.frame = NSRect(x: 0, y: 3, width: 3, height: max(0, h - 6))
         english.isHidden = !originals
         let suffix = current.finalized ? "" : "…"
-        english.update(originals ? current.source + suffix : "", font: en, color: style.englishInk.color, animate: animateText, now: time)
+        english.update(originals ? current.source + suffix : "", font: en, color: style.englishInk.color, animate: animateLines, now: time)
         chinese.update(current.translation.isEmpty && originals ? "" : current.translation + suffix, font: zh,
-                       color: style.chineseInk.color, animate: animateText, now: time)
+                       color: style.chineseInk.color, animate: animateLines, now: time)
         while history.count > count { history.removeLast().removeFromSuperview() }
         while history.count < count {
             let past = PastGroup()

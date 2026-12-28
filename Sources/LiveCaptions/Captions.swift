@@ -28,15 +28,24 @@ public struct CaptionSegment: Equatable {
     public var translation = ""
 }
 
-// NeMo produces cumulative hypotheses. Never apply a revision to an already submitted pair.
+// A seal is provisional until the ASR stream ends. Never skip a changed
+// prefix by guessing how many new words correspond to the old seal.
 struct Segmenter {
     private var consumed = ""
     private var since: Double?
     private(set) var draft = ""
 
+    func revisesSeals(_ text: String) -> Bool {
+        guard !consumed.isEmpty else { return false }
+        guard text.hasPrefix(consumed) else { return true }
+        // A former sentence stop can become a decimal point (25. → 25.50).
+        guard let next = text.dropFirst(consumed.count).first, !next.isWhitespace else { return false }
+        return consumed.last == "." || consumed.last?.isLetter == true
+    }
+
     mutating func update(_ text: String, at time: Double, final: Bool) -> [String] {
-        // Preserve the original anchor across transient punctuation revisions.
-        var start = text.hasPrefix(consumed) ? text.index(text.startIndex, offsetBy: consumed.count) : alignedStart(in: text)
+        if revisesSeals(text) { self = Segmenter() }
+        var start = text.index(text.startIndex, offsetBy: consumed.count)
         draft = String(text[start...])
         if draft.allSatisfy(\.isWhitespace) { draft = ""; since = nil }
         var result: [String] = []
@@ -54,39 +63,6 @@ struct Segmenter {
         if draft.allSatisfy(\.isWhitespace) { draft = ""; since = nil }
         if final { self = Segmenter() }
         return result
-    }
-
-    // Minimum edit distance to a prefix, preferring a matching terminal word
-    // on ties. The remaining words still belong to the live draft.
-    private func alignedStart(in text: String) -> String.Index {
-        let anchor = consumed.split { !$0.isLetter && !$0.isNumber }.map { $0.lowercased() }
-        let tokens = text.split { !$0.isLetter && !$0.isNumber }
-        guard !anchor.isEmpty, !tokens.isEmpty else { return text.startIndex }
-        let words = tokens.map { $0.lowercased() }
-        var costs = Array(0...words.count)
-        for (i, word) in anchor.enumerated() {
-            var row = [i + 1]
-            for (j, other) in words.enumerated() {
-                row.append(min(costs[j] + (word == other ? 0 : 1), costs[j + 1] + 1, row[j] + 1))
-            }
-            costs = row
-        }
-        var best = 0, confidence = 0
-        let nextDraftWord = draft.split { !$0.isLetter && !$0.isNumber }.first?.lowercased()
-        for i in words.indices {
-            let end = tokens[i].endIndex
-            let punctuation = end < text.endIndex && ".;!?".contains(text[end])
-            let keepsTail = i + 1 < words.count && words[i + 1] == nextDraftWord
-            let score = (words[i] == anchor.last ? 4 : 0) + (keepsTail ? 2 : 0) + (punctuation ? 1 : 0)
-            if costs[i + 1] < costs[best] || costs[i + 1] == costs[best] && score > confidence {
-                best = i + 1
-                confidence = score
-            }
-        }
-        guard best > 0 else { return text.startIndex }
-        var end = tokens[best - 1].endIndex
-        while end < text.endIndex && ".,;:!?。？！".contains(text[end]) { end = text.index(after: end) }
-        return end
     }
 
     // A draft may change. Freeze only punctuation, ASR endpoints or a bounded long clause.
@@ -218,6 +194,9 @@ public final class CaptionSession {
     public private(set) var quiet = false
     public private(set) var delayed = false
     private var splitter = Segmenter()
+    // Only this cumulative ASR stream can be revised. A new stream may have
+    // identical text, and must never inherit the previous stream's identity.
+    private var seals: [CaptionSegment] = []
     private var pending: [CaptionSegment] = []
     private struct Request {
         let id: Int
@@ -292,11 +271,17 @@ public final class CaptionSession {
         run = nil
         old?.stop()
         phase = state
+        if state == .error(.overloaded) {
+            // Discard queued placeholders, keeping unread translations in view.
+            groups.removeAll { group in
+                group.translation.isEmpty && pending.contains { $0.id == group.id }
+            }
+        } else if !keep { groups = [] }
+        seals = []
         pending = []
         flight = nil
         resetDraft()
         splitter = Segmenter()
-        if !keep { groups = [] }
         quiet = false
         delayed = false
         changed()
@@ -322,18 +307,25 @@ public final class CaptionSession {
             if !awaitingFreshAudio && pending.isEmpty && draftID == nil && canClear() && ProcessInfo.processInfo.systemUptime - lastTranslation >= CaptionHighlight.readingTime { groups = [] }
         case .failure(let error): return end(.error(error))
         case let .hypothesis(text, at, final):
+            let revised = splitter.revisesSeals(text)
             let previous = splitter.draft
             let complete = splitter.update(text, at: at, final: final)
-            for source in complete {
-                guard pending.count < 4 else { return end(.error(.overloaded)) }
-                guard let group = updateDraft(source) else { return }
-                pending.append(group)
-                resetDraft()
+            if revised {
+                guard replaceSeals(with: complete) else { return }
+            } else {
+                for source in complete {
+                    guard pending.count < 4 else { return end(.error(.overloaded)) }
+                    guard let group = updateDraft(source) else { return }
+                    pending.append(group)
+                    seals.append(group)
+                    resetDraft()
+                }
             }
+            if final { seals = [] }
             let source = splitter.draft.trimmingCharacters(in: .whitespaces)
             if !source.isEmpty {
                 guard var group = updateDraft(source) else { return }
-                if complete.isEmpty, let prefix = splitter.preview(after: submitted, previous: previous, at: at),
+                if !revised, complete.isEmpty, let prefix = splitter.preview(after: submitted, previous: previous, at: at),
                    at - submittedAt >= 0.4 || prefix.dropFirst(submitted.count).split(separator: " ").count >= 3 {
                     group.source = prefix
                     candidate = group
@@ -343,7 +335,7 @@ public final class CaptionSession {
                 resetDraft()
             }
             if let request = flight, !request.final,
-               request.group.id != draftID || request.group.revision != groups.last?.revision {
+               !pending.isEmpty || request.group.id != draftID || request.group.revision != groups.last?.revision {
                 flight = nil
                 run?.cancelTranslation()
             }
@@ -370,6 +362,68 @@ public final class CaptionSession {
         changed()
     }
 
+    // On a changed seal, parse the full stream again. Keep unchanged neighbors,
+    // and reuse the affected IDs in order, invalidating every old revision.
+    private func replaceSeals(with complete: [String]) -> Bool {
+        var old = seals
+        if draftID != nil, let draft = groups.last { old.append(draft) }
+        let tail = splitter.draft.trimmingCharacters(in: .whitespaces)
+        let sources = complete + (tail.isEmpty ? [] : [tail])
+        // Align whole sentences. Unchanged matches, including repeated short
+        // sentences between two edits, retain their translations and requests.
+        let diff = complete.difference(from: seals.map(\.source))
+        var removed = Set<Int>(), inserted = Set<Int>()
+        for edit in diff {
+            switch edit {
+            case let .remove(index, _, _): removed.insert(index)
+            case let .insert(index, _, _): inserted.insert(index)
+            }
+        }
+        var matches = Array(zip(seals.indices.filter { !removed.contains($0) },
+                                complete.indices.filter { !inserted.contains($0) }))
+        let retainDraft = draftID != nil && !tail.isEmpty && old.last?.source == tail
+        if retainDraft { matches.append((seals.count, complete.count)) }
+        var anchors: [CaptionSegment] = []
+        var invalid = Set<Int>(), replacements: [CaptionSegment] = []
+        var start = 0
+        for (oldEnd, newEnd) in matches + [(old.count, sources.count)] {
+            let changed = old[start..<oldEnd]
+            invalid.formUnion(changed.map(\.id))
+            for (offset, source) in sources[anchors.count..<newEnd].enumerated() {
+                let group: CaptionSegment
+                if offset < changed.count {
+                    let prior = old[start + offset]
+                    group = CaptionSegment(id: prior.id, source: source, revision: prior.revision + 1)
+                } else {
+                    groupSequence += 1
+                    group = CaptionSegment(id: groupSequence, source: source)
+                }
+                anchors.append(group)
+                replacements.append(group)
+            }
+            if oldEnd < old.count { anchors.append(old[oldEnd]) }
+            start = oldEnd + 1
+        }
+        pending.removeAll { invalid.contains($0.id) }
+        if let request = flight, invalid.contains(request.group.id) {
+            run?.cancelTranslation()
+            flight = nil
+        }
+        groups.removeAll { invalid.contains($0.id) }
+        if !retainDraft { resetDraft() }
+        seals = Array(anchors.prefix(complete.count))
+        if !tail.isEmpty { draftID = anchors.last?.id }
+        let order = Dictionary(uniqueKeysWithValues: anchors.enumerated().map { ($1.id, $0) })
+        for group in replacements {
+            if group.id != draftID && pending.count >= 4 { end(.error(.overloaded)); return false }
+            if groups.count >= 32 && evictReadGroup() == nil { return false }
+            let position = groups.firstIndex { order[$0.id, default: -1] > order[group.id, default: -1] } ?? groups.endIndex
+            groups.insert(group, at: position)
+            if group.id != draftID { pending.append(group) }
+        }
+        return true
+    }
+
     private func resetDraft() {
         draftID = nil
         submitted = ""
@@ -378,21 +432,23 @@ public final class CaptionSession {
         candidate = nil
     }
 
+    private func evictReadGroup() -> Int? {
+        guard let index = groups.firstIndex(where: { group in
+            !pending.contains(where: { $0.id == group.id }) && (hasRead?(group) ?? canClear())
+        }) else {
+            end(.error(.overloaded))
+            return nil
+        }
+        groups.remove(at: index)
+        return index
+    }
+
     private func updateDraft(_ source: String) -> CaptionSegment? {
         if draftID == nil {
             awaitingFreshAudio = false
             groupSequence += 1
             draftID = groupSequence
-            if groups.count >= 32 {
-                guard let index = groups.firstIndex(where: { group in
-                    !pending.contains(where: { $0.id == group.id }) && (hasRead?(group) ?? canClear())
-                }) else {
-                    // If the panel stays hidden, preserve unread text and surface overload.
-                    end(.error(.overloaded), keep: true)
-                    return nil
-                }
-                groups.remove(at: index)
-            }
+            if groups.count >= 32 && evictReadGroup() == nil { return nil }
             groups.append(CaptionSegment(id: groupSequence, source: source))
         }
         let i = groups.count - 1

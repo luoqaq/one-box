@@ -54,14 +54,14 @@ public struct CaptionViewport {
     public let rowHeight: CGFloat
     public let gap: CGFloat
 
-    public init(size: CGSize, english: CGFloat, chinese: CGFloat, desired: CGFloat, unread: Int, scrolling: Bool) {
+    public init(size: CGSize, english: CGFloat, chinese: CGFloat, desired: CGFloat, unread: Int, scrolling: Bool, hasHistory: Bool = false) {
         gap = size.height < 110 ? 1 : 6
         let minimum = english + chinese + (english > 0 ? gap : 0)
         let row: CGFloat = english > 0 ? 48 : 27
         compact = size.height < minimum + row + gap
         rowHeight = compact ? 27 : row
         let budget = size.height - minimum - gap
-        if budget < rowHeight && (unread > 0 || scrolling) {
+        if budget < rowHeight && (hasHistory || unread > 0 || scrolling) {
             sideWidth = floor(size.width * 0.40)
             capacity = 1
         } else {

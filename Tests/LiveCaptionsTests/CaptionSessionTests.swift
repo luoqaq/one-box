@@ -363,19 +363,22 @@ struct CaptionSessionTests {
     @Test func correctedSealedLengthDoesNotShiftNextGroup() {
         var split = Segmenter()
         #expect(split.update("It works. Next", at: 0, final: false) == ["It works."])
-        #expect(split.update("It actually works. Next line.", at: 1, final: true) == ["Next line."])
+        #expect(split.revisesSeals("It actually works. Next line."))
+        #expect(split.update("It actually works. Next line.", at: 1, final: true) == ["It actually works.", "Next line."])
     }
 
     @Test func realignsCommittedWordsAcrossPunctuationChanges() {
         var split = Segmenter()
         #expect(split.update("It works. Next", at: 0, final: false) == ["It works."])
         for text in ["It works next", "It. Works next", "It worked. Next", "It really works. Next", "It works. Next"] {
-            #expect(split.update(text, at: 1, final: false).isEmpty)
-            #expect(split.draft.lowercased().trimmingCharacters(in: .whitespaces) == "next")
+            let complete = split.update(text, at: 1, final: false)
+            let words = (complete + [split.draft]).joined(separator: " ").split(separator: " ")
+            #expect(words.joined(separator: " ") == text)
+            #expect(split.draft.lowercased().hasSuffix("next"))
         }
-        #expect(split.update("It works next week.", at: 2, final: true) == ["next week."])
+        #expect(split.update("It works next week.", at: 2, final: true) == ["It works next week."])
         #expect(split.update("One! Two! More", at: 3, final: false) == ["One!", "Two!"])
-        #expect(split.update("One two more words.", at: 4, final: true) == ["more words."])
+        #expect(split.update("One two more words.", at: 4, final: true) == ["One two more words."])
     }
 
     @Test func noPartialAssertionsAcrossNegationOrAmounts() {
@@ -462,6 +465,166 @@ struct CaptionSessionTests {
         }
         #expect(session.groups.first?.translation == "字幕1")
         #expect(session.phase == .error(.overloaded) || session.groups.count == 33)
+        session.stop()
+    }
+
+    @Test(arguments: [false, true])
+    func revisedSealReplacesWholeGroup(alreadyVisible: Bool) async throws {
+        for (partial, corrected, old, replacement) in [
+            ("It is safe. Not", "It is not safe today.", "安全", "今天不安全"),
+            ("It costs 25. Dollars", "It costs 26 dollars.", "25 美元", "26 美元"),
+            ("It costs 25. Dollars", "It costs 25.50 dollars.", "25 美元", "25.50 美元"),
+            ("Pay $30. Next", "Pay €30 instead.", "30 美元", "改付 30 欧元"),
+            ("The door is open. We", "The door is closed today.", "开门", "今天关门")
+        ] {
+            let rig = Rig(), session = rig.session
+            session.play()
+            let run = try #require(rig.runs.first)
+            run.emit(.hypothesis(partial, 1, false))
+            await rig.drain()
+            let original = try #require(session.groups.first)
+            if alreadyVisible {
+                run.emit(.translated(1, old))
+                await rig.drain()
+                #expect(session.pairs.first?.translation == old)
+            }
+            run.emit(.hypothesis(corrected, 2, true))
+            await rig.drain()
+            #expect(run.submitted.map(\.source).last == corrected)
+            #expect(session.groups.count == 1 && session.reading.current?.id == original.id)
+            #expect(session.reading.current?.revision == original.revision + 1)
+            #expect(session.pairs.isEmpty && session.reading.current?.translation == "")
+            #expect(run.cancellations == (alreadyVisible ? 0 : 1))
+            run.emit(.translated(1, old))
+            run.emit(.translated(2, replacement))
+            run.emit(.translated(1, old))
+            await rig.drain()
+            #expect(session.pairs.map(\.translation) == [replacement])
+            session.stop()
+        }
+    }
+
+    @Test func correctedMiddleSealPreservesNeighborsAndRejectsRollback() async throws {
+        let rig = Rig(), session = rig.session
+        session.play()
+        let run = try #require(rig.runs.first)
+        let a = "Hello! It is safe. Wait! Next"
+        let b = "Hello! It is not safe today. Wait! Next"
+        run.emit(.hypothesis(a, 1, false))
+        run.emit(.translated(1, "你好"))
+        run.emit(.translated(2, "安全"))
+        run.emit(.translated(3, "等等"))
+        await rig.drain()
+        let before = session.groups
+        run.emit(.hypothesis(b, 2, false))
+        run.emit(.hypothesis(b, 2.1, false))
+        await rig.drain()
+        #expect(run.submitted.count == 4 && run.submitted.last?.source == "It is not safe today.")
+        #expect(session.groups.map(\.id) == before.map(\.id))
+        #expect(session.groups.map(\.translation) == ["你好", "", "等等", ""])
+        run.emit(.hypothesis(a, 3, false))
+        run.emit(.translated(2, "旧肯定"))
+        run.emit(.translated(4, "旧否定"))
+        await rig.drain()
+        #expect(run.submitted.count == 5 && run.submitted.last?.source == "It is safe.")
+        #expect(session.groups.first(where: { $0.id == before[1].id })?.revision == 2)
+        #expect(session.groups.map(\.translation) == ["你好", "", "等等", ""])
+        run.emit(.translated(5, "新肯定"))
+        run.emit(.translated(4, "迟到"))
+        await rig.drain()
+        #expect(session.groups.map(\.translation) == ["你好", "新肯定", "等等", ""])
+        session.stop()
+    }
+
+    @Test(arguments: [false, true])
+    func overloadPreservesUnreadSnapshot(workerFailure: Bool) async throws {
+        let rig = Rig(), session = rig.session
+        session.play()
+        let run = try #require(rig.runs.first)
+        run.emit(.hypothesis("Before!", 1, true))
+        run.emit(.translated(1, "未读"))
+        await rig.drain()
+        run.emit(workerFailure ? .failure(.overloaded) : .hypothesis("A! B! C! D! E!", 2, true))
+        await rig.drain()
+        #expect(session.phase == .error(.overloaded) && !session.active)
+        #expect(session.groups.first?.translation == "未读" && session.groups.count <= 32)
+        session.pause(clear: true)
+        #expect(session.groups.isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func stalledFinalsKeepUnreadAndAllowRestart(batched: Bool) async throws {
+        let rig = Rig(), session = rig.session
+        session.play()
+        let run = try #require(rig.runs.first)
+        run.emit(.hypothesis("Before!", 1, true))
+        run.emit(.translated(1, "未读"))
+        await rig.drain()
+        let unread = try #require(session.groups.first)
+        run.emit(.hypothesis("Blocked!", 2, true))
+        await rig.drain()
+        #expect(run.submitted.last?.source == "Blocked!")
+        let sources = ["A!", "B!", "C!", "D!", "E!"]
+        for text in batched ? [sources.joined(separator: " ")] : sources {
+            run.emit(.hypothesis(text, 3, true))
+            await rig.drain()
+        }
+        #expect(session.phase == .error(.overloaded) && run.stops == 1)
+        #expect(session.groups.first == unread && session.groups.count <= 32)
+        session.play()
+        let resumed = try #require(rig.runs.last)
+        run.emit(.translated(2, "过期"))
+        resumed.emit(.hypothesis("Fresh!", 1, true))
+        await rig.drain()
+        let fresh = try #require(resumed.submitted.first)
+        resumed.emit(.translated(fresh.id, "新的"))
+        await rig.drain()
+        #expect(session.phase == .running && session.pairs.map(\.translation) == ["未读", "新的"])
+        session.stop()
+    }
+
+    @Test func correctionAndTailGrowthPreserveInterveningFinals() async throws {
+        let rig = Rig(), session = rig.session
+        session.play()
+        let run = try #require(rig.runs.first)
+        run.emit(.hypothesis("It costs 25. Wait! Wait! Go", 1, false))
+        for i in 1...3 { run.emit(.translated(i, "译文\(i)")) }
+        await rig.drain()
+        let original = session.groups
+        run.emit(.hypothesis("It costs 26 dollars. Wait! Wait! Go now.", 2, true))
+        await rig.drain()
+        #expect(session.groups.map(\.id) == original.map(\.id))
+        #expect(session.groups.map(\.translation) == ["", "译文2", "译文3", ""])
+        run.emit(.translated(4, "26 美元"))
+        run.emit(.translated(5, "现在走"))
+        await rig.drain()
+        #expect(run.submitted.suffix(2).map(\.source) == ["It costs 26 dollars.", "Go now."])
+        #expect(session.pairs.map(\.translation) == ["26 美元", "译文2", "译文3", "现在走"])
+        run.emit(.hypothesis("It costs 25.", 3, true))
+        await rig.drain()
+        #expect(session.groups.count == 5 && session.groups.first == session.pairs.first)
+        session.stop()
+    }
+
+    @Test func retractsSealedPreviewWhenTheAsrChangesMeaning() async throws {
+        let rig = Rig(), session = rig.session
+        session.play()
+        let run = try #require(rig.runs.first)
+        run.emit(.hypothesis("It is safe", 0, false))
+        run.emit(.hypothesis("It is safe.", 1, false))
+        run.emit(.translated(1, "安全"))
+        run.emit(.hypothesis("It is safe. Not", 2, false))
+        await rig.drain()
+        let original = try #require(session.reading.previous)
+        #expect(original.translation == "安全" && !original.finalized)
+        run.emit(.hypothesis("It is not safe today.", 3, true))
+        run.emit(.translated(2, "仍然安全"))
+        await rig.drain()
+        #expect(session.reading.current?.id == original.id && session.reading.current?.translation == "")
+        #expect(run.submitted.last?.source == "It is not safe today.")
+        run.emit(.translated(3, "今天不安全"))
+        await rig.drain()
+        #expect(session.pairs.map(\.translation) == ["今天不安全"])
         session.stop()
     }
 

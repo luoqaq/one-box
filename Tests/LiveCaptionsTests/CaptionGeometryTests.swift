@@ -51,6 +51,14 @@ struct CaptionGeometryTests {
         #expect(back.capacity == 0 && back.sideWidth == 0)
     }
 
+    @Test func lateHistoryDoesNotChangeLiveWidth() {
+        let widths = [0, 1, 4, 0].map { unread in
+            CaptionViewport(size: CGSize(width: 328, height: 77), english: 33, chinese: 43,
+                            desired: 248, unread: unread, scrolling: false, hasHistory: true).sideWidth
+        }
+        #expect(Set(widths) == [131])
+    }
+
     @Test func restoration() {
         let main = CGRect(x: 0, y: 0, width: 1000, height: 600)
         for bad in [CGRect.zero, CGRect(x: CGFloat.nan, y: 0, width: 1, height: 10),
