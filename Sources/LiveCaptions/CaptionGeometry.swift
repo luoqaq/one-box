@@ -34,6 +34,45 @@ public enum CaptionGripEdge: CaseIterable {
     }
 }
 
+public struct CaptionHistoryReview {
+    public private(set) var offset = 0
+    public init() {}
+
+    public mutating func scroll(older: Bool, count: Int) {
+        offset = min(count, max(0, offset + (older ? 1 : -1)))
+    }
+
+    public mutating func resume() { offset = 0 }
+}
+
+// At minimum height history moves beside the live lines. Scrolling only
+// changes the selected history, never the space reserved for current text.
+public struct CaptionViewport {
+    public let sideWidth: CGFloat
+    public let capacity: Int
+    public let compact: Bool
+    public let rowHeight: CGFloat
+    public let gap: CGFloat
+
+    public init(size: CGSize, english: CGFloat, chinese: CGFloat, desired: CGFloat, unread: Int, scrolling: Bool) {
+        gap = size.height < 110 ? 1 : 6
+        let minimum = english + chinese + (english > 0 ? gap : 0)
+        let row: CGFloat = english > 0 ? 48 : 27
+        compact = size.height < minimum + row + gap
+        rowHeight = compact ? 27 : row
+        let budget = size.height - minimum - gap
+        if budget < rowHeight && (unread > 0 || scrolling) {
+            sideWidth = floor(size.width * 0.40)
+            capacity = 1
+        } else {
+            sideWidth = 0
+            let maximum = max(0, Int((budget + 4) / (rowHeight + 4)))
+            let natural = Int((size.height - desired - 10) / (rowHeight + 4))
+            capacity = min(maximum, max(1, natural, unread))
+        }
+    }
+}
+
 public enum CaptionGeometry {
     public static func restore(_ saved: CGRect?, screens: [CGRect], fallback: CGRect) -> CGRect {
         func area(_ screen: CGRect, _ frame: CGRect) -> CGFloat {

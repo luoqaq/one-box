@@ -47,6 +47,8 @@ public struct CaptionAppearance: Equatable {
 
 // Only time actually spent on screen counts toward the reading interval.
 public struct CaptionHighlight {
+    // Leave two display frames for layout and presentation of the first glyphs.
+    static let readingTime: TimeInterval = 1.24
     private var text = ""
     private var shownAt: TimeInterval?
     private var elapsed: TimeInterval = 0
@@ -67,12 +69,12 @@ public struct CaptionHighlight {
     }
 
     public func needsReading(_ translation: String, at now: TimeInterval) -> Bool {
-        !translation.isEmpty && (text != translation || duration(at: now) < 1.2)
+        !translation.isEmpty && (text != translation || duration(at: now) < Self.readingTime)
     }
 
     public func alpha(at now: TimeInterval, reduceMotion: Bool) -> Double {
         guard !text.isEmpty else { return 0.38 }
-        let age = duration(at: now) - 1.2
+        let age = duration(at: now) - Self.readingTime
         if age < 0 { return 1 }
         return reduceMotion ? 0.38 : max(0.38, 1 - 0.62 * age / 0.24)
     }

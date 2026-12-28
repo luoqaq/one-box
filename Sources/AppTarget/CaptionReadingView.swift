@@ -55,7 +55,7 @@ private final class ReadingLine: NSView {
 @MainActor
 private final class PastGroup: NSView {
     let english = ReadingLine(), chinese = ReadingLine()
-    private let earlier = NSTextField(labelWithString: "上句")
+    private let earlier = NSTextField(labelWithString: "")
     var groupID = 0
     var restingY: CGFloat = 0
     var shift: CGFloat = 0
@@ -70,14 +70,17 @@ private final class PastGroup: NSView {
     }
     required init?(coder: NSCoder) { nil }
 
-    func show(_ group: CaptionSegment, style: CaptionAppearance, originals: Bool, compact: Bool, enHeight: CGFloat, now: TimeInterval) {
+    func show(_ group: CaptionSegment, style: CaptionAppearance, originals: Bool, compact: Bool, side: Bool, enHeight: CGFloat, now: TimeInterval) {
         groupID = group.id
         earlier.isHidden = !compact
-        earlier.frame = NSRect(x: 0, y: 5, width: 30, height: 16)
-        let indent: CGFloat = compact ? 33 : 0
+        earlier.stringValue = "第 \(group.id) 组"
+        let labelWidth = ceil(earlier.intrinsicContentSize.width) + 4
+        earlier.frame = NSRect(x: 0, y: side ? bounds.height - 17 : 5, width: labelWidth, height: 16)
+        let indent: CGFloat = compact && !side ? labelWidth + 4 : 0
+        let top = side ? bounds.height - 18 : bounds.height
         english.isHidden = !originals
-        english.frame = NSRect(x: 0, y: bounds.height - enHeight, width: bounds.width, height: enHeight)
-        chinese.frame = NSRect(x: indent, y: 0, width: bounds.width - indent, height: bounds.height - enHeight)
+        english.frame = NSRect(x: 0, y: top - enHeight, width: bounds.width, height: enHeight)
+        chinese.frame = NSRect(x: indent, y: 0, width: bounds.width - indent, height: top - enHeight)
         english.update(originals ? group.source : "", font: .systemFont(ofSize: min(15, CGFloat(style.englishSize))),
                        color: style.englishInk.color, animate: false, now: now)
         chinese.update(group.translation + (group.finalized || group.translation.isEmpty ? "" : "…"),
@@ -100,8 +103,10 @@ final class CaptionReadingView: NSView {
     private var style = CaptionAppearance()
     private var originals = true, reduced = false, paused = false
     private var lastSize = NSSize.zero
-    private var scrollOffset = 0
+    private var review = CaptionHistoryReview()
     private var waiting = false
+    private var exitReview: DispatchWorkItem?
+    var readable: (NSRect) -> Bool = { _ in true }
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
     override init(frame: NSRect) {
@@ -133,7 +138,8 @@ final class CaptionReadingView: NSView {
     private func unread(_ group: CaptionSegment, at time: TimeInterval) -> Bool {
         (highlights[group.id] ?? CaptionHighlight()).needsReading(group.translation, at: time)
     }
-    var canClear: Bool { !groups.contains { unread($0, at: now) } }
+    func hasRead(_ group: CaptionSegment) -> Bool { !unread(group, at: now) }
+    var canClear: Bool { groups.allSatisfy(hasRead) }
 
     func update(_ session: CaptionSession, style: CaptionAppearance, reduceMotion: Bool) {
         guard let current = session.groups.last else { reset(); return }
@@ -141,7 +147,7 @@ final class CaptionReadingView: NSView {
         let newFocus = current.id != groups.last?.id
         let animate = !reduceMotion && session.phase == .running && !groups.isEmpty && lastSize == bounds.size
             && originals == session.originals && self.style.englishSize == style.englishSize && self.style.chineseSize == style.chineseSize
-        if newFocus { scrollOffset = 0 }
+        if newFocus { exitReview?.cancel(); review.resume() }
         groups = session.groups
         highlights = highlights.filter { key, _ in groups.contains { $0.id == key } }
         self.style = style
@@ -156,7 +162,18 @@ final class CaptionReadingView: NSView {
 
     override func scrollWheel(with event: NSEvent) {
         guard groups.count > 1, event.scrollingDeltaY != 0 else { return }
-        scrollOffset = min(groups.count - 1, max(0, scrollOffset + (event.scrollingDeltaY < 0 ? 1 : -1)))
+        exitReview?.cancel()
+        review.scroll(older: event.scrollingDeltaY < 0, count: groups.count - 1)
+        if review.offset > 0 {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.review.resume()
+                self.arrange(at: self.now)
+                self.tick()
+            }
+            exitReview = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
+        }
         arrange(at: now)
         tick()
     }
@@ -165,40 +182,33 @@ final class CaptionReadingView: NSView {
         guard let current = groups.last else { return }
         let en = NSFont.systemFont(ofSize: CGFloat(style.englishSize))
         let zh = NSFont.systemFont(ofSize: CGFloat(style.chineseSize), weight: .medium)
-        let w = max(1, bounds.width - 14)
         let enMin = originals ? ceil(en.ascender - en.descender + en.leading) + 2 : 0
         let zhMin = ceil(zh.ascender - zh.descender + zh.leading) + 2
-        let gap: CGFloat = bounds.height < 110 ? 1 : 6
-        let minimum = enMin + zhMin + (originals ? gap : 0)
-        let fullRow: CGFloat = originals ? 48 : 27
-        let compact = bounds.height < minimum + fullRow + gap
-        let row: CGFloat = compact ? 27 : fullRow
+        let scrollOffset = review.offset
         let prior = groups.dropLast()
-        let candidates = prior.filter { !compact || !$0.translation.isEmpty }
-        // At minimum height a pending English line can share the viewport with
-        // the previous translation. A separate marker identifies the new group.
-        let priority = candidates.filter { unread($0, at: time) }
-        let borrow = compact && originals && bounds.height < minimum + row + gap && (!priority.isEmpty || scrollOffset > 0 && !candidates.isEmpty)
-        let reserve = borrow ? enMin : minimum
-        let budget = max(0, bounds.height - reserve - gap)
-        let desired = height(style: style, originals: originals, width: bounds.width) - fullRow - 14
-        let maximum = max(0, Int((budget + 4) / (row + 4)))
-        let natural = Int((bounds.height - desired - 10) / (row + 4))
-        let capacity = min(maximum, max(1, natural, priority.count))
-        var selected = Array(priority.prefix(capacity))
-        if scrollOffset > 0 { selected = [] }
-        for item in candidates.reversed().dropFirst(min(max(0, scrollOffset - 1), max(0, candidates.count - 1))) where selected.count < capacity {
+        let priority = prior.filter { unread($0, at: time) }
+        let desired = height(style: style, originals: originals, width: bounds.width) - (originals ? 48 : 27) - 14
+        let layout = CaptionViewport(size: bounds.size, english: enMin, chinese: zhMin, desired: desired,
+                                     unread: priority.count, scrolling: scrollOffset > 0)
+        let side = layout.sideWidth > 0
+        let gap = layout.gap, row = layout.rowHeight, capacity = layout.capacity
+        let candidates = prior.filter { !layout.compact || !$0.translation.isEmpty }
+        var selected = scrollOffset == 0 ? Array(priority.prefix(capacity)) : []
+        let skip = min(max(0, scrollOffset - 1), max(0, candidates.count - 1))
+        for item in candidates.reversed().dropFirst(skip) where selected.count < capacity {
             if !selected.contains(where: { $0.id == item.id }) { selected.append(item) }
         }
         selected.sort { $0.id > $1.id }
-        waiting = (priority.count > capacity || borrow) && capacity > 0 && scrollOffset == 0
+        waiting = (priority.count > capacity || side) && scrollOffset == 0
         let count = selected.count
         let rowSpace = CGFloat(count) * (row + 4) - 4
-        let available = count == 0 ? bounds.height : bounds.height - rowSpace - gap
-        let h = borrow ? enMin : min(desired, available)
+        let available = count == 0 || side ? bounds.height : bounds.height - rowSpace - gap
+        let h = min(desired, available)
+        let focusWidth = bounds.width - layout.sideWidth
+        let w = max(1, focusWidth - 14)
         let enHeight = originals ? min(h, max(enMin, min(rows(en, count: w < 540 ? 3 : 2), h - zhMin - gap))) : 0
         let zhHeight = max(0, h - enHeight - (originals ? gap : 0))
-        focus.frame = NSRect(x: 0, y: bounds.height - h, width: bounds.width, height: h)
+        focus.frame = NSRect(x: 0, y: bounds.height - h, width: focusWidth, height: h)
         english.frame = NSRect(x: 14, y: h - enHeight, width: w, height: enHeight)
         chinese.frame = NSRect(x: 14, y: 0, width: w, height: zhHeight)
         marker.frame = NSRect(x: 0, y: 3, width: 3, height: max(0, h - 6))
@@ -207,40 +217,52 @@ final class CaptionReadingView: NSView {
         english.update(originals ? current.source + suffix : "", font: en, color: style.englishInk.color, animate: animateText, now: time)
         chinese.update(current.translation.isEmpty && originals ? "" : current.translation + suffix, font: zh,
                        color: style.chineseInk.color, animate: animateText, now: time)
-        let visible = Set(selected.map(\.id) + (borrow ? [] : [current.id]))
-        for id in Array(highlights.keys) where !visible.contains(id) || paused { highlights[id]?.hide(at: time) }
-        if !paused && !borrow { highlights[current.id, default: CaptionHighlight()].show(current.translation, at: time) }
         while history.count > count { history.removeLast().removeFromSuperview() }
         while history.count < count {
             let past = PastGroup()
             history.append(past)
             addSubview(past, positioned: .below, relativeTo: focus)
         }
-        var top = bounds.height - h - min(14, max(gap, bounds.height - h - rowSpace))
+        var top = side ? bounds.height : bounds.height - h - min(14, max(gap, bounds.height - h - rowSpace))
         var spare = max(0, top - rowSpace)
         let shift = min(row + 4, max(0, bounds.height - h - top))
         for (past, group) in zip(history, selected) {
-            if !paused { highlights[group.id, default: CaptionHighlight()].show(group.translation, at: time) }
-            let bilingual = originals && !compact
+            let bilingual = originals && (!layout.compact || side)
             let enFont = NSFont.systemFont(ofSize: min(15, CGFloat(style.englishSize)))
             let zhFont = NSFont.systemFont(ofSize: min(19, CGFloat(style.chineseSize)), weight: .medium)
             let wrapEN = bilingual && spare >= 21 && (group.source as NSString).size(withAttributes: [.font: enFont]).width > w
             let extraEN: CGFloat = wrapEN ? 21 : 0
             spare -= extraEN
-            let wrapZH = !compact && spare >= 27 && (group.translation as NSString).size(withAttributes: [.font: zhFont]).width > w
+            let wrapZH = !layout.compact && spare >= 27 && (group.translation as NSString).size(withAttributes: [.font: zhFont]).width > w
             let extraZH: CGFloat = wrapZH ? 27 : 0
             spare -= extraZH
-            let height = row + extraEN + extraZH
+            let height = side ? bounds.height : row + extraEN + extraZH
             if newFocus { past.shift = shift }
             else { past.shift = min(past.shift, shift) }
             past.restingY = top - height
-            past.frame = NSRect(x: 14, y: past.restingY, width: w, height: height)
-            past.show(group, style: style, originals: bilingual, compact: compact, enHeight: bilingual ? 21 + extraEN : 0, now: time)
+            past.frame = NSRect(x: side ? focusWidth + 8 : 14, y: past.restingY,
+                                width: side ? layout.sideWidth - 8 : w, height: height)
+            past.show(group, style: style, originals: bilingual, compact: layout.compact, side: side,
+                      enHeight: bilingual ? 21 + (side ? 0 : extraEN) : 0, now: time)
             top = past.restingY - 4
         }
+        var visible = Set<Int>()
+        func observe(_ group: CaptionSegment, line: NSView) {
+            let rect = convert(line.bounds, from: line)
+            guard !paused, !isHiddenOrHasHiddenAncestor, rect.height > 0, bounds.contains(rect), readable(rect) else { return }
+            visible.insert(group.id)
+            highlights[group.id, default: CaptionHighlight()].show(group.translation, at: time)
+        }
+        observe(current, line: chinese)
+        for (past, group) in zip(history, selected) { observe(group, line: past.chinese) }
+        for id in Array(highlights.keys) where !visible.contains(id) { highlights[id]?.hide(at: time) }
     }
 
     func reset() {
+        exitReview?.cancel()
+        exitReview = nil
+        waiting = false
+        review.resume()
         timer?.invalidate()
         timer = nil
         motion = CaptionMotion()
@@ -256,14 +278,16 @@ final class CaptionReadingView: NSView {
     @objc private func tick() {
         let time = now
         let p = motion.progress(at: time)
-        if waiting && !paused && history.contains(where: { (highlights[$0.groupID]?.alpha(at: time, reduceMotion: reduced) ?? 0) < 1 }) {
+        if waiting && !paused && history.contains(where: { past in
+            groups.contains { $0.id == past.groupID && !unread($0, at: time) }
+        }) {
             arrange(at: time)
         }
         var moving = p < 1
         for past in history {
             let alpha = highlights[past.groupID]?.alpha(at: time, reduceMotion: reduced) ?? 0.38
             past.alphaValue = max(alpha, 1 - 0.62 * p)
-            past.setFrameOrigin(NSPoint(x: 14, y: past.restingY + (1 - p) * past.shift))
+            past.setFrameOrigin(NSPoint(x: past.frame.minX, y: past.restingY + (1 - p) * past.shift))
             if alpha > 0.38 { moving = true }
         }
         let movingEN = english.step(time), movingZH = chinese.step(time)

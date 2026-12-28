@@ -48,8 +48,8 @@ struct CaptionAppearanceTests {
         highlight.hide(at: 0.87)
         highlight.show("你好", at: 5)
         #expect(highlight.alpha(at: 5.59, reduceMotion: true) == 1)
-        #expect(highlight.alpha(at: 5.61, reduceMotion: true) == 0.38)
-        #expect(highlight.alpha(at: 5.85, reduceMotion: false) == 0.38)
+        #expect(highlight.alpha(at: 5.65, reduceMotion: true) == 0.38)
+        #expect(highlight.alpha(at: 5.90, reduceMotion: false) == 0.38)
         highlight.show("你好！", at: 6)
         #expect(highlight.alpha(at: 7.19, reduceMotion: false) == 1)
     }

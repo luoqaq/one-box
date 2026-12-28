@@ -26,7 +26,7 @@ final class InferenceProcesses {
         let process = Process()
         process.executableURL = file
         process.arguments = arguments
-        process.environment = ["HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin", "TMPDIR": directory.path]
+        process.environment = ["HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin", "TMPDIR": (workingDirectory ?? directory).path]
         process.currentDirectoryURL = workingDirectory ?? directory
         process.standardInput = stdin ?? FileHandle.nullDevice
         process.standardOutput = stdout ?? FileHandle.nullDevice

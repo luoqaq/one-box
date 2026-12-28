@@ -31,35 +31,21 @@ public struct CaptionSegment: Equatable {
 // NeMo produces cumulative hypotheses. Never apply a revision to an already submitted pair.
 struct Segmenter {
     private var consumed = ""
-    private var sealedCount = 0
     private var since: Double?
     private(set) var draft = ""
 
     mutating func update(_ text: String, at time: Double, final: Bool) -> [String] {
-        // A correction in an already sealed sentence can change its character count.
-        // Re-find its boundary before slicing the cumulative hypothesis.
-        if !text.hasPrefix(consumed) {
-            draft = text
-            for _ in 0..<sealedCount {
-                guard let end = boundary(final: false) else {
-                    draft = ""
-                    if final { self = Segmenter() }
-                    return []
-                }
-                draft = String(draft[end...])
-            }
-            consumed = String(text.dropLast(draft.count))
-        } else {
-            draft = String(text.dropFirst(consumed.count))
-        }
+        // Preserve the original anchor across transient punctuation revisions.
+        var start = text.hasPrefix(consumed) ? text.index(text.startIndex, offsetBy: consumed.count) : alignedStart(in: text)
+        draft = String(text[start...])
         if draft.allSatisfy(\.isWhitespace) { draft = ""; since = nil }
         var result: [String] = []
         while !draft.isEmpty {
             if since == nil { since = time }
             guard let end = boundary(final: final) else { break }
             let part = draft[..<end]
-            consumed += part
-            sealedCount += 1
+            start = text.index(start, offsetBy: part.count)
+            consumed = String(text[..<start])
             let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.contains(where: { $0.isLetter || $0.isNumber }) { result.append(trimmed) }
             draft = String(draft[end...])
@@ -68,6 +54,39 @@ struct Segmenter {
         if draft.allSatisfy(\.isWhitespace) { draft = ""; since = nil }
         if final { self = Segmenter() }
         return result
+    }
+
+    // Minimum edit distance to a prefix, preferring a matching terminal word
+    // on ties. The remaining words still belong to the live draft.
+    private func alignedStart(in text: String) -> String.Index {
+        let anchor = consumed.split { !$0.isLetter && !$0.isNumber }.map { $0.lowercased() }
+        let tokens = text.split { !$0.isLetter && !$0.isNumber }
+        guard !anchor.isEmpty, !tokens.isEmpty else { return text.startIndex }
+        let words = tokens.map { $0.lowercased() }
+        var costs = Array(0...words.count)
+        for (i, word) in anchor.enumerated() {
+            var row = [i + 1]
+            for (j, other) in words.enumerated() {
+                row.append(min(costs[j] + (word == other ? 0 : 1), costs[j + 1] + 1, row[j] + 1))
+            }
+            costs = row
+        }
+        var best = 0, confidence = 0
+        let nextDraftWord = draft.split { !$0.isLetter && !$0.isNumber }.first?.lowercased()
+        for i in words.indices {
+            let end = tokens[i].endIndex
+            let punctuation = end < text.endIndex && ".;!?".contains(text[end])
+            let keepsTail = i + 1 < words.count && words[i + 1] == nextDraftWord
+            let score = (words[i] == anchor.last ? 4 : 0) + (keepsTail ? 2 : 0) + (punctuation ? 1 : 0)
+            if costs[i + 1] < costs[best] || costs[i + 1] == costs[best] && score > confidence {
+                best = i + 1
+                confidence = score
+            }
+        }
+        guard best > 0 else { return text.startIndex }
+        var end = tokens[best - 1].endIndex
+        while end < text.endIndex && ".,;:!?。？！".contains(text[end]) { end = text.index(after: end) }
+        return end
     }
 
     // A draft may change. Freeze only punctuation, ASR endpoints or a bounded long clause.
@@ -99,6 +118,7 @@ struct Segmenter {
     }
 
     private static let weakEnds: Set<String> = [
+        "should", "could", "must", "might", "may", "shall", "did", "do", "does", "had", "were", "need",
         "not", "never", "no", "without", "cannot", "a", "the", "an", "and", "of", "or", "to", "is", "with", "in",
         "only", "about", "are", "this", "that", "some", "on", "for", "but", "it", "by", "as", "at", "from", "if",
         "which", "your", "we", "can", "will", "would", "has", "was", "be", "more", "than", "also", "really",
@@ -106,9 +126,35 @@ struct Segmenter {
         "doing", "going", "computer", "binary", "data", "machine", "artificial", "search", "creative", "open",
         "high", "problem", "algorithm", "greater", "less", "equal", "decimal", "technical", "such", "otherwise", "just", "so", "actually"
     ]
+    private static let quantities: Set<String> = [
+        "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
+        "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty", "thirty",
+        "forty", "fifty", "sixty", "seventy", "eighty", "ninety", "hundred", "thousand", "million", "billion",
+        "trillion", "dozen", "half", "quarter", "point", "minus", "plus"
+    ]
+    private static func sensitive(_ token: String) -> Bool {
+        let word = token.lowercased().trimmingCharacters(in: .punctuationCharacters)
+        return word.contains(where: \.isNumber) || word.split(separator: "-").contains { quantities.contains(String($0)) }
+            || word.hasSuffix("n't") || word.hasSuffix("n’t")
+            || ["not", "never", "no", "none", "nothing", "neither", "nor", "without", "cannot", "nobody", "hardly"].contains(word)
+    }
+
+    // Recheck both sides of a candidate when its context changes.
+    static func supports(_ prefix: String, in source: String) -> Bool {
+        guard !prefix.isEmpty else { return true }
+        guard source.hasPrefix(prefix) else { return false }
+        let tail = source.dropFirst(prefix.count)
+        if let next = tail.first, !next.isWhitespace && !".,!?;:".contains(next) { return false }
+        let following = tail.split(whereSeparator: \.isWhitespace).prefix(2).map { $0.lowercased() }
+        if let first = following.first, sensitive(first) { return false }
+        if following.count == 2, ["really", "actually", "almost", "just", "only", "about"].contains(following[0]),
+           sensitive(following[1]) { return false }
+        return true
+    }
+
     private static func safeEnd(_ token: String) -> Bool {
         let w = token.lowercased().trimmingCharacters(in: .punctuationCharacters)
-        return !w.isEmpty && !weakEnds.contains(w) && !w.hasSuffix("n't") && !w.hasSuffix("n’t") && !w.contains(where: \.isNumber)
+        return !w.isEmpty && !weakEnds.contains(w) && !sensitive(w)
     }
 
     // Translate the entire stable prefix. A later revision can change Chinese word order.
@@ -117,7 +163,6 @@ struct Segmenter {
         let text = draft.trimmingCharacters(in: .whitespaces)
         let prior = previous.trimmingCharacters(in: .whitespaces)
         let open = ["if", "although", "unless", "when", "because", "while", "whether"]
-        let sensitive = ["not", "never", "no", "cannot", "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"]
         // Punctuation also confirms a complete last word before the next sentence starts.
         for end in text.indices.reversed() where text[end].isWhitespace || (text[end] == "." && text.index(after: end) == text.endIndex) {
             let part = String(text[..<end])
@@ -126,7 +171,7 @@ struct Segmenter {
             let words = part.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
             guard words.count >= 3, let last = words.last else { break }
             let next = text[text.index(after: end)...].lowercased()
-            if words.suffix(2).contains(where: { sensitive.contains($0) || $0.hasSuffix("n't") || $0.hasSuffix("n’t") || $0.contains(where: \.isNumber) }) { return nil }
+            if words.suffix(2).contains(where: Self.sensitive) || !Self.supports(part, in: text) { return nil }
             if text[end] == "." && (last.count < 2 || ["mr", "dr", "mrs", "ms", "e.g", "i.e"].contains(last)) { return nil }
             if last == "computer" && next.hasPrefix("s") || last == "programming" && next.hasPrefix("l") { return nil }
             if !Self.safeEnd(last) || open.contains(last) || ["new", "all", "have", "you"].contains(last) { continue }
@@ -145,6 +190,7 @@ enum CaptionEvent {
 protocol CaptionRun: AnyObject {
     func start(language: CaptionLanguage, send: @escaping (CaptionEvent) -> Void)
     func translate(_ segment: CaptionSegment)
+    func cancelTranslation()
     func stop()
 }
 
@@ -155,6 +201,7 @@ public final class CaptionSession {
     // Older builds persisted a direction. Never restore it into this English-only preview.
     public let language: CaptionLanguage = .english
     public var originals: Bool { didSet { defaults.set(originals, forKey: "captions.originals"); changed() } }
+    public var hasRead: ((CaptionSegment) -> Bool)?
     public var canClear: () -> Bool = { true }
     public var changed: () -> Void = {}
     public private(set) var groups: [CaptionSegment] = []
@@ -209,6 +256,7 @@ public final class CaptionSession {
         case .stopped: return "已停止"
         case .error(.permission): return "未授权"
         case .error(.connectionTimeout): return "等待超时"
+        case .error(.overloaded): return "处理过载"
         case .error: return "已断开"
         case .running:
             if !pending.isEmpty { return "翻译中" }
@@ -234,7 +282,7 @@ public final class CaptionSession {
 
     public func stop() { end(.stopped) }
     public func pause(clear: Bool = false) {
-        if active || phase == .paused { end(.paused, keep: !clear) }
+        if active || phase == .paused || clear && !groups.isEmpty { end(.paused, keep: !clear) }
     }
 
     private func end(_ state: Phase, keep: Bool = false) {
@@ -271,19 +319,20 @@ public final class CaptionSession {
         case .sound: quiet = false
         case .delay(let flag): delayed = flag
         case .fade:
-            if !awaitingFreshAudio && pending.isEmpty && draftID == nil && canClear() && ProcessInfo.processInfo.systemUptime - lastTranslation >= 1.2 { groups = [] }
+            if !awaitingFreshAudio && pending.isEmpty && draftID == nil && canClear() && ProcessInfo.processInfo.systemUptime - lastTranslation >= CaptionHighlight.readingTime { groups = [] }
         case .failure(let error): return end(.error(error))
         case let .hypothesis(text, at, final):
             let previous = splitter.draft
             let complete = splitter.update(text, at: at, final: final)
             for source in complete {
                 guard pending.count < 4 else { return end(.error(.overloaded)) }
-                pending.append(updateDraft(source))
+                guard let group = updateDraft(source) else { return }
+                pending.append(group)
                 resetDraft()
             }
             let source = splitter.draft.trimmingCharacters(in: .whitespaces)
             if !source.isEmpty {
-                var group = updateDraft(source)
+                guard var group = updateDraft(source) else { return }
                 if complete.isEmpty, let prefix = splitter.preview(after: submitted, previous: previous, at: at),
                    at - submittedAt >= 0.4 || prefix.dropFirst(submitted.count).split(separator: " ").count >= 3 {
                     group.source = prefix
@@ -292,6 +341,11 @@ public final class CaptionSession {
             } else if draftID != nil {
                 groups.removeLast()
                 resetDraft()
+            }
+            if let request = flight, !request.final,
+               request.group.id != draftID || request.group.revision != groups.last?.revision {
+                flight = nil
+                run?.cancelTranslation()
             }
             latestTime = at
             drain()
@@ -324,21 +378,26 @@ public final class CaptionSession {
         candidate = nil
     }
 
-    private func updateDraft(_ source: String) -> CaptionSegment {
+    private func updateDraft(_ source: String) -> CaptionSegment? {
         if draftID == nil {
             awaitingFreshAudio = false
             groupSequence += 1
             draftID = groupSequence
-            if groups.count >= 32 { groups.removeFirst() }
+            if groups.count >= 32 {
+                guard let index = groups.firstIndex(where: { group in
+                    !pending.contains(where: { $0.id == group.id }) && (hasRead?(group) ?? canClear())
+                }) else {
+                    // If the panel stays hidden, preserve unread text and surface overload.
+                    end(.error(.overloaded), keep: true)
+                    return nil
+                }
+                groups.remove(at: index)
+            }
             groups.append(CaptionSegment(id: groupSequence, source: source))
         }
         let i = groups.count - 1
         groups[i].source = source
-        func valid(_ prefix: String) -> Bool {
-            guard !prefix.isEmpty, source != prefix else { return true }
-            guard source.hasPrefix(prefix), let next = source.dropFirst(prefix.count).first else { return false }
-            return next.isWhitespace || ".,!?;:".contains(next)
-        }
+        func valid(_ prefix: String) -> Bool { Segmenter.supports(prefix, in: source) }
         if !valid(submitted) {
             groups[i].revision += 1
             submitted = ""

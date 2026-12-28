@@ -30,9 +30,12 @@ private final class BlockingInference: CaptionInference {
         lock.withLock { inputs.append(first) }
         result(first == 1 ? "Alpha! Next" : "Charlie! New", false)
     }
-    func translate(_ text: String) throws -> String {
+    func translate(_ text: String, owner: InferenceProcesses) throws -> String {
         lock.withLock { submitted += 1 }
-        _ = gate.wait(timeout: .now() + 4)
+        if text == "preview" {
+            let deadline = Date(timeIntervalSinceNow: 4)
+            while !owner.stopped && !stopped && Date() < deadline { Thread.sleep(forTimeInterval: 0.002) }
+        } else if text != "final" { _ = gate.wait(timeout: .now() + 4) }
         lock.withLock { finished += 1 }
         return "过期"
     }
@@ -48,6 +51,19 @@ struct CaptionLifecycleTests {
     private func wait(until condition: () -> Bool) async throws {
         for _ in 0..<200 where !condition() { try await Task.sleep(for: .milliseconds(5)) }
         try #require(condition())
+    }
+
+    @Test func cancellingPreviewUnblocksSerialTranslatorWithoutStoppingCapture() async throws {
+        let model = BlockingInference(), audio = PacketSource()
+        let run = LiveRun(audio: audio, inference: model)
+        defer { run.stop() }
+        run.start(language: .english) { _ in }
+        run.translate(CaptionSegment(id: 1, source: "preview"))
+        try await wait { model.counts == [1, 0] }
+        run.cancelTranslation()
+        run.translate(CaptionSegment(id: 2, source: "final"))
+        try await wait { model.counts == [2, 2] }
+        #expect(model.running && audio.counts == [0, 0])
     }
 
     @Test func pauseInterruptsTranslationAndStartsWithFreshPackets() async throws {

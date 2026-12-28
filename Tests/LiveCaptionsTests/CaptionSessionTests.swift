@@ -6,7 +6,8 @@ private final class StubRun: CaptionRun {
     var emit: (CaptionEvent) -> Void = { _ in }
     var language: CaptionLanguage?
     var submitted: [CaptionSegment] = []
-    var stops = 0
+    var stops = 0, cancellations = 0
+    func cancelTranslation() { cancellations += 1 }
     func start(language: CaptionLanguage, send: @escaping (CaptionEvent) -> Void) {
         self.language = language
         emit = send
@@ -256,7 +257,7 @@ struct CaptionSessionTests {
         run.emit(.hypothesis("We are learning computer science today", 2, false))
         run.emit(.hypothesis("We are teaching computer science today. New", 3, false))
         await rig.drain()
-        #expect(run.submitted.count == 1)
+        #expect(run.submitted.count == 2 && run.cancellations == 1)
         run.emit(.translated(1, "旧稿"))
         await rig.drain()
         #expect(session.draftTranslation.isEmpty && session.finalizingTranslation.isEmpty)
@@ -363,6 +364,105 @@ struct CaptionSessionTests {
         var split = Segmenter()
         #expect(split.update("It works. Next", at: 0, final: false) == ["It works."])
         #expect(split.update("It actually works. Next line.", at: 1, final: true) == ["Next line."])
+    }
+
+    @Test func realignsCommittedWordsAcrossPunctuationChanges() {
+        var split = Segmenter()
+        #expect(split.update("It works. Next", at: 0, final: false) == ["It works."])
+        for text in ["It works next", "It. Works next", "It worked. Next", "It really works. Next", "It works. Next"] {
+            #expect(split.update(text, at: 1, final: false).isEmpty)
+            #expect(split.draft.lowercased().trimmingCharacters(in: .whitespaces) == "next")
+        }
+        #expect(split.update("It works next week.", at: 2, final: true) == ["next week."])
+        #expect(split.update("One! Two! More", at: 3, final: false) == ["One!", "Two!"])
+        #expect(split.update("One two more words.", at: 4, final: true) == ["more words."])
+    }
+
+    @Test func noPartialAssertionsAcrossNegationOrAmounts() {
+        for (prefix, tail) in [("I think we should", "not"), ("We need twenty", "five"),
+                               ("We need two hundred", "and twenty"), ("We recommend buying", "nothing"),
+                               ("I think they could", "never"), ("Our new plan costs", "25 dollars")] {
+            var split = Segmenter()
+            _ = split.update(prefix, at: 0, final: false)
+            _ = split.update(prefix + " " + tail, at: 1, final: false)
+            #expect(split.preview(after: "", previous: prefix, at: 1) == nil, "\(prefix) | \(tail)")
+        }
+    }
+
+    @Test func retractsUnsafePreviewBeforeCallbackAndRecovers() async throws {
+        let rig = Rig(), session = rig.session
+        session.play()
+        let run = try #require(rig.runs.first)
+        let base = "We recommend buying"
+        run.emit(.hypothesis(base, 0, false))
+        run.emit(.hypothesis(base + " supplies", 1, false))
+        await rig.drain()
+        #expect(run.submitted.first?.source == base)
+        run.emit(.hypothesis(base + " nothing", 1.2, false))
+        run.emit(.translated(1, "我们建议购买"))
+        await rig.drain()
+        #expect(session.draftTranslation.isEmpty)
+        let corrected = "We should not buy twenty five new computers"
+        run.emit(.hypothesis(corrected, 2, false))
+        run.emit(.hypothesis(corrected + " today", 3, false))
+        await rig.drain()
+        let request = try #require(run.submitted.last)
+        #expect(request.source == corrected)
+        run.emit(.translated(request.id, "我们不该购买二十五台新电脑"))
+        await rig.drain()
+        #expect(session.draftTranslation == "我们不该购买二十五台新电脑")
+        session.stop()
+    }
+
+    @Test func amountRevisionRetractsAlreadyVisibleTranslation() async throws {
+        let rig = Rig(), session = rig.session
+        session.play()
+        let run = try #require(rig.runs.first)
+        run.emit(.hypothesis("We purchased twenty five new computers", 0, false))
+        run.emit(.hypothesis("We purchased twenty five new computers today", 1, false))
+        run.emit(.translated(1, "买了二十五台新电脑"))
+        await rig.drain()
+        #expect(session.draftTranslation == "买了二十五台新电脑")
+        run.emit(.hypothesis("We purchased twenty six", 2, false))
+        await rig.drain()
+        #expect(session.draftTranslation.isEmpty)
+        run.emit(.hypothesis("We purchased twenty six new computers.", 3, true))
+        run.emit(.translated(2, "买了二十六台新电脑"))
+        await rig.drain()
+        #expect(session.reading.current?.translation == "买了二十六台新电脑")
+        session.stop()
+    }
+
+    @Test func finalPreemptsStalledPreview() async throws {
+        let rig = Rig(), session = rig.session
+        session.play()
+        let run = try #require(rig.runs.first)
+        run.emit(.hypothesis("We recommend buying", 0, false))
+        run.emit(.hypothesis("We recommend buying supplies", 1, false))
+        run.emit(.hypothesis("We recommend buying supplies.", 2, true))
+        await rig.drain()
+        #expect(run.submitted.map(\.source) == ["We recommend buying", "We recommend buying supplies."])
+        #expect(run.cancellations == 1)
+        run.emit(.translated(2, "定稿"))
+        run.emit(.translated(1, "草稿"))
+        await rig.drain()
+        #expect(session.pairs.last?.translation == "定稿")
+        session.stop()
+    }
+
+    @Test func noSilentEvictionWhenReadingIsBlocked() async throws {
+        let rig = Rig(), session = rig.session
+        session.canClear = { false }
+        session.play()
+        let run = try #require(rig.runs.first)
+        for id in 1...33 {
+            run.emit(.hypothesis("Line \(id)!", Double(id), true))
+            run.emit(.translated(id, "字幕\(id)"))
+            await rig.drain()
+        }
+        #expect(session.groups.first?.translation == "字幕1")
+        #expect(session.phase == .error(.overloaded) || session.groups.count == 33)
+        session.stop()
     }
 
     @Test func segmentation() {

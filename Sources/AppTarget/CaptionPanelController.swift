@@ -114,7 +114,14 @@ final class CaptionPanelController: NSObject {
     }
 
     private func observe(_ panel: CaptionPanel) {
+        session.hasRead = { [weak self] group in self?.reading.hasRead(group) ?? false }
         session.canClear = { [weak self] in self?.reading.canClear ?? true }
+        reading.readable = { [weak self, weak panel] rect in
+            guard let self, let panel, panel.occlusionState.contains(.visible) else { return false }
+            let screenRect = panel.convertToScreen(self.reading.convert(rect, to: nil))
+            return self.editor?.frame.intersects(screenRect) != true
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(render), name: NSWindow.didChangeOcclusionStateNotification, object: panel)
         self.session.changed = { [weak self] in self?.render() }
         let workspace = NSWorkspace.shared.notificationCenter
         for event in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
@@ -155,6 +162,8 @@ final class CaptionPanelController: NSObject {
         session.stop()
         session.changed = {}
         session.canClear = { true }
+        session.hasRead = nil
+        reading.readable = { _ in true }
         reading.reset()
         remember(panel)
         panel.close()
@@ -286,6 +295,7 @@ final class CaptionPanelController: NSObject {
         body.isHidden = hasText
         let messageHeight = min(max(0, h - footer), ceil(body.intrinsicContentSize.height) + 2)
         body.frame = NSRect(x: inset, y: bottom + h - messageHeight, width: contentWidth, height: messageHeight)
+        if let editor { positionEditor(editor, panel: panel, visible: visible) }
         reading.isHidden = !hasText
         if hasText {
             reading.frame = NSRect(x: inset, y: bottom, width: contentWidth, height: h)
@@ -315,7 +325,6 @@ final class CaptionPanelController: NSObject {
             button.frame = NSRect(x: edge, y: height - (compact ? 33 : 40), width: CGFloat(size), height: 26)
             edge -= 6
         }
-        if let editor { positionEditor(editor, panel: panel, visible: visible) }
         direction.stringValue = width < 530 ? "当前识别：英语" : "当前识别：英语 → 简体中文"
         let directionWidth = ceil(direction.intrinsicContentSize.width)
         direction.isHidden = edge - directionWidth < inset + 90

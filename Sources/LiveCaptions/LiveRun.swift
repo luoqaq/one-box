@@ -26,7 +26,7 @@ protocol CaptionInference: AnyObject {
     var stopped: Bool { get }
     func prepare(_ language: CaptionLanguage) throws
     func push(_ samples: [Float], result: (String, Bool) -> Void) throws
-    func translate(_ text: String) throws -> String
+    func translate(_ text: String, owner: InferenceProcesses) throws -> String
     func stop()
 }
 
@@ -44,6 +44,7 @@ final class LiveRun: CaptionRun {
     }
     private var timeout: DispatchWorkItem?
     private let worker = DispatchQueue(label: "OneBox.captions.audio", qos: .userInitiated)
+    private var translation: InferenceProcesses?
     private let translations = DispatchQueue(label: "OneBox.captions.text", qos: .userInitiated)
 
     init(audio: CaptionAudioSource = SystemAudio(), inference: CaptionInference = LocalInference()) {
@@ -126,14 +127,23 @@ final class LiveRun: CaptionRun {
     }
 
     func translate(_ segment: CaptionSegment) {
+        let owner = InferenceProcesses()
+        translation = owner
         translations.async { [self] in
-            let text = try? inference.translate(segment.source)
-            if !inference.stopped { send(.translated(segment.id, text)) }
+            guard !owner.stopped, !inference.stopped else { return }
+            let text = try? inference.translate(segment.source, owner: owner)
+            if !owner.stopped && !inference.stopped { send(.translated(segment.id, text)) }
         }
+    }
+
+    func cancelTranslation() {
+        translation?.stop()
+        translation = nil
     }
 
     func stop() {
         callbackLock.withLock { callback = nil }
+        cancelTranslation()
         timeout?.cancel()
         timeout = nil
         audio.cancel()

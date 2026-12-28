@@ -28,6 +28,29 @@ struct CaptionGeometryTests {
         }
     }
 
+    @Test func liveBilingualViewportSurvivesHistoryReview() {
+        var review = CaptionHistoryReview()
+        for (older, expected) in [(false, 0), (true, 1), (true, 2), (false, 1), (false, 0)] {
+            review.scroll(older: older, count: 4)
+            #expect(review.offset == expected)
+            let scrolling = review.offset > 0
+            let tiny = CaptionViewport(size: CGSize(width: 328, height: 77), english: 33, chinese: 43,
+                                       desired: 248, unread: 4, scrolling: scrolling)
+            #expect(tiny.sideWidth > 0 && tiny.capacity == 1)
+            #expect(328 - tiny.sideWidth > 180)
+            let regular = CaptionViewport(size: CGSize(width: 588, height: 85), english: 21, chinese: 29,
+                                          desired: 112, unread: 4, scrolling: scrolling)
+            #expect(regular.capacity == 1 && regular.sideWidth == 0)
+            #expect(85 - regular.rowHeight - 2 * regular.gap >= 21 + 29)
+        }
+        review.scroll(older: true, count: 4)
+        review.resume()
+        #expect(review.offset == 0)
+        let back = CaptionViewport(size: CGSize(width: 328, height: 77), english: 33, chinese: 43,
+                                   desired: 248, unread: 0, scrolling: false)
+        #expect(back.capacity == 0 && back.sideWidth == 0)
+    }
+
     @Test func restoration() {
         let main = CGRect(x: 0, y: 0, width: 1000, height: 600)
         for bad in [CGRect.zero, CGRect(x: CGFloat.nan, y: 0, width: 1, height: 10),
