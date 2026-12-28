@@ -268,9 +268,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(launcherItem)
 
         if router.captions.active {
-            let stop = NSMenuItem(title: "停止实时字幕", action: #selector(stopCaptions), keyEquivalent: "")
-            stop.target = self
-            menu.addItem(stop)
+            let pause = NSMenuItem(title: router.captions.activeAction, action: #selector(pauseCaptions), keyEquivalent: "")
+            pause.target = self
+            menu.addItem(pause)
         }
 
         let clipboardItem = NSMenuItem(title: "剪贴板历史", action: #selector(menuOpenClipboard), keyEquivalent: "")
@@ -299,7 +299,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return menu
     }
 
-    @objc private func stopCaptions() { router.captions.stop() }
+    @objc private func pauseCaptions() { router.captions.pauseOrCancel() }
 
     @objc private func menuOpenLauncher() {
         router.hideLauncher()

@@ -46,7 +46,7 @@ final class LocalInference {
         try paths.validate()
         self.language = language
         try processes.createDirectory()
-        let server = try TranslationPool.shared.acquire(paths)
+        let server = try TranslationPool.shared.acquire(paths, owner: processes)
         try lock.withLock {
             guard !stopped else { throw CaptionError.models }
             translator = server
@@ -78,7 +78,7 @@ final class LocalInference {
 
     func translate(_ text: String) throws -> String {
         guard let server = lock.withLock({ translator }) else { throw CaptionError.models }
-        return try server.translate(text, target: language == .english ? "中文" : "英语", selection: false)
+        return try server.translate(text, target: language == .english ? "中文" : "英语", selection: false, owner: processes)
     }
 
     func stop() {

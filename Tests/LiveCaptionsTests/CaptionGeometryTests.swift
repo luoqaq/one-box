@@ -1,0 +1,44 @@
+import Foundation
+import CoreGraphics
+import Testing
+@testable import LiveCaptions
+
+struct CaptionGeometryTests {
+    private let screen = CGRect(x: -1200, y: 100, width: 1200, height: 800)
+    private let frame = CGRect(x: -1000, y: 300, width: 600, height: 300)
+
+    @Test(arguments: CaptionGripEdge.allCases)
+    func hitsAndAnchors(_ edge: CaptionGripEdge) {
+        let hit = edge.region(in: frame.size)
+        let point = CGPoint(x: hit.midX, y: hit.midY)
+        #expect(CaptionGripEdge.allCases.filter { $0.region(in: frame.size).contains(point) } == [edge])
+        let left = hit.minX == 0, right = hit.maxX == frame.width
+        let bottom = hit.minY == 0, top = hit.maxY == frame.height
+        for amount: CGFloat in [-5000, 30, 5000] {
+            let delta = CGPoint(x: left ? -amount : amount, y: bottom ? -amount : amount)
+            let resized = edge.resize(frame, delta: delta, in: screen)
+            #expect(screen.contains(resized))
+            #expect((360...1080).contains(resized.width) && (120...640).contains(resized.height))
+            #expect((left || frame.minX == resized.minX) && (right || frame.maxX == resized.maxX))
+            #expect((bottom || frame.minY == resized.minY) && (top || frame.maxY == resized.maxY))
+            if amount == 30 {
+                #expect(resized.width == (left || right ? 630 : 600))
+                #expect(resized.height == (top || bottom ? 330 : 300))
+            }
+        }
+    }
+
+    @Test func restoration() {
+        let main = CGRect(x: 0, y: 0, width: 1000, height: 600)
+        for bad in [CGRect.zero, CGRect(x: CGFloat.nan, y: 0, width: 1, height: 10),
+                    CGRect(x: 0, y: 0, width: -100, height: 200), NSRectFromString("broken")] {
+            #expect(CaptionGeometry.restore(bad, screens: [main], fallback: main) == CGRect(x: 190, y: 88, width: 620, height: 128))
+        }
+        let saved = NSRectFromString(NSStringFromRect(frame))
+        #expect(CaptionGeometry.restore(saved, screens: [main, screen], fallback: main) == frame)
+        #expect(main.contains(CaptionGeometry.restore(saved, screens: [main], fallback: main)))
+        let huge = CGRect(x: -1000, y: 350, width: 1300, height: 950)
+        let limited = CaptionGeometry.restore(huge, screens: [main, screen], fallback: main)
+        #expect(screen.contains(limited) && limited.size == CGSize(width: 1080, height: 640))
+    }
+}

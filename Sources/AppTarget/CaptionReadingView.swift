@@ -26,6 +26,14 @@ private final class ReadingLine: NSView {
         field.attributedStringValue = NSAttributedString(string: text, attributes: [
             .font: font, .foregroundColor: color, .paragraphStyle: paragraph])
         let height = ceil(field.intrinsicContentSize.height)
+        // Limit the viewport to whole lines when text overflows.
+        if height > bounds.height {
+            let line = ceil(font.ascender - font.descender + font.leading) + paragraph.lineSpacing
+            let visibleLines = max(1, floor((bounds.height + paragraph.lineSpacing) / line))
+            let excess = max(0, bounds.height - visibleLines * line + paragraph.lineSpacing)
+            frame.size.height -= excess
+            frame.origin.y += excess
+        }
         let y = max(0, bounds.height - height)
         let offset = height - field.frame.height
         // Only a genuine extra line moves existing text. Do not restart for every word.
@@ -46,63 +54,60 @@ private final class ReadingLine: NSView {
 
 @MainActor
 private final class PastGroup: NSView {
-    private let english = NSTextField(labelWithString: ""), chinese = NSTextField(labelWithString: "")
+    let english = ReadingLine(), chinese = ReadingLine()
+    private let earlier = NSTextField(labelWithString: "上句")
+    var groupID = 0
+    var restingY: CGFloat = 0
+    var shift: CGFloat = 0
+
     override init(frame: NSRect) {
         super.init(frame: frame)
-        for label in [english, chinese] {
-            label.maximumNumberOfLines = 1
-            label.lineBreakMode = .byTruncatingHead
-            addSubview(label)
-        }
-        isHidden = true
+        addSubview(english)
+        addSubview(chinese)
+        earlier.font = .systemFont(ofSize: 11, weight: .medium)
+        earlier.textColor = .secondaryLabelColor
+        addSubview(earlier)
     }
     required init?(coder: NSCoder) { nil }
 
-    func show(english source: String, chinese translation: String, style: CaptionAppearance, originals: Bool) {
-        english.frame = NSRect(x: 0, y: bounds.height - 21, width: bounds.width, height: 21)
-        english.font = .systemFont(ofSize: min(15, CGFloat(style.englishSize)))
-        english.textColor = style.englishInk.color
-        english.stringValue = originals ? source : ""
+    func show(_ group: CaptionSegment, style: CaptionAppearance, originals: Bool, compact: Bool, enHeight: CGFloat, now: TimeInterval) {
+        groupID = group.id
+        earlier.isHidden = !compact
+        earlier.frame = NSRect(x: 0, y: 5, width: 30, height: 16)
+        let indent: CGFloat = compact ? 33 : 0
         english.isHidden = !originals
-        chinese.frame = NSRect(x: 0, y: 0, width: bounds.width, height: 27)
-        chinese.font = .systemFont(ofSize: min(19, CGFloat(style.chineseSize)), weight: .medium)
-        chinese.textColor = style.chineseInk.color
-        chinese.stringValue = translation
-        isHidden = false
-    }
-
-    func place(width: CGFloat, top: CGFloat, gap: CGFloat) {
-        let height = english.isHidden ? 27 : 48 + gap
-        frame = NSRect(x: 14, y: top - height, width: width, height: height)
-        english.setFrameOrigin(NSPoint(x: 0, y: height - 21))
-    }
-
-    func clear() {
-        isHidden = true
-        english.stringValue = ""
-        chinese.stringValue = ""
+        english.frame = NSRect(x: 0, y: bounds.height - enHeight, width: bounds.width, height: enHeight)
+        chinese.frame = NSRect(x: indent, y: 0, width: bounds.width - indent, height: bounds.height - enHeight)
+        english.update(originals ? group.source : "", font: .systemFont(ofSize: min(15, CGFloat(style.englishSize))),
+                       color: style.englishInk.color, animate: false, now: now)
+        chinese.update(group.translation + (group.finalized || group.translation.isEmpty ? "" : "…"),
+                       font: .systemFont(ofSize: min(19, CGFloat(style.chineseSize)), weight: .medium),
+                       color: style.chineseInk.color, animate: false, now: now)
+        _ = english.step(now)
+        _ = chinese.step(now)
     }
 }
 
 @MainActor
 final class CaptionReadingView: NSView {
-    private var history = PastGroup(), outgoing = PastGroup()
+    private var history: [PastGroup] = []
     private let focus = NSView(), marker = NSView()
     private let english = ReadingLine(), chinese = ReadingLine()
     private var motion = CaptionMotion()
     private var timer: Timer?
-    private var focusY: CGFloat = 0
-    private var hasContent = false
-    private var appearanceKey = CaptionAppearance()
-    private var showsOriginal = true
-    private var lastWidth: CGFloat = 0
+    private var highlights: [Int: CaptionHighlight] = [:]
+    private var groups: [CaptionSegment] = []
+    private var style = CaptionAppearance()
+    private var originals = true, reduced = false, paused = false
+    private var lastSize = NSSize.zero
+    private var scrollOffset = 0
+    private var waiting = false
+    private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
         layer?.masksToBounds = true
-        addSubview(outgoing)
-        addSubview(history)
         addSubview(focus)
         focus.addSubview(english)
         focus.addSubview(chinese)
@@ -125,88 +130,144 @@ final class CaptionReadingView: NSView {
         return (originals ? rows(en, count: lines) + 6 + 21 : 0) + rows(zh, count: lines) + 27 + 14
     }
 
+    private func unread(_ group: CaptionSegment, at time: TimeInterval) -> Bool {
+        (highlights[group.id] ?? CaptionHighlight()).needsReading(group.translation, at: time)
+    }
+    var canClear: Bool { !groups.contains { unread($0, at: now) } }
+
     func update(_ session: CaptionSession, style: CaptionAppearance, reduceMotion: Bool) {
-        let (current, previous) = session.reading
-        let previousID = previous?.id
-        let currentEN = session.originals ? current?.source ?? "" : ""
-        let currentZH = current?.translation ?? ""
-        let ellipsis = session.following ? "…" : ""
-        let now = ProcessInfo.processInfo.systemUptime
-        let canMove = !reduceMotion && session.phase == .running && hasContent && appearanceKey == style
-            && showsOriginal == session.originals && lastWidth == bounds.width
-        let sameGroup = previousID == motion.previousID
-        motion.update(previousID: previousID, animated: canMove, now: now)
-        appearanceKey = style
-        showsOriginal = session.originals
-        lastWidth = bounds.width
-        hasContent = true
-        let w = bounds.width - 14
-        let historyHeight: CGFloat = session.originals ? 48 : 27
-        if !sameGroup {
-            swap(&history, &outgoing)
-            history.clear()
-        }
-        if !canMove || previousID == nil { outgoing.clear() }
-        if previousID != nil {
-            history.setFrameSize(NSSize(width: w, height: historyHeight))
-            let partial = session.following && previousID != session.pairs.last?.id
-            let translation = previous?.translation ?? ""
-            let pastZH = partial && !translation.isEmpty ? translation + "…" : translation
-            history.show(english: previous?.source ?? "", chinese: pastZH,
-                         style: style, originals: session.originals)
-        }
-        focusY = historyHeight + 14
-        let h = max(1, bounds.height - focusY)
-        focus.setFrameSize(NSSize(width: bounds.width, height: h))
+        guard let current = session.groups.last else { reset(); return }
+        let time = now
+        let newFocus = current.id != groups.last?.id
+        let animate = !reduceMotion && session.phase == .running && !groups.isEmpty && lastSize == bounds.size
+            && originals == session.originals && self.style.englishSize == style.englishSize && self.style.chineseSize == style.chineseSize
+        if newFocus { scrollOffset = 0 }
+        groups = session.groups
+        highlights = highlights.filter { key, _ in groups.contains { $0.id == key } }
+        self.style = style
+        originals = session.originals
+        reduced = reduceMotion
+        paused = session.phase != .running
+        lastSize = bounds.size
+        motion.update(previousID: session.reading.previous?.id, animated: animate, now: time)
+        arrange(at: time, animateText: animate && !newFocus, newFocus: newFocus)
+        tick()
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        guard groups.count > 1, event.scrollingDeltaY != 0 else { return }
+        scrollOffset = min(groups.count - 1, max(0, scrollOffset + (event.scrollingDeltaY < 0 ? 1 : -1)))
+        arrange(at: now)
+        tick()
+    }
+
+    private func arrange(at time: TimeInterval, animateText: Bool = false, newFocus: Bool = false) {
+        guard let current = groups.last else { return }
         let en = NSFont.systemFont(ofSize: CGFloat(style.englishSize))
         let zh = NSFont.systemFont(ofSize: CGFloat(style.chineseSize), weight: .medium)
-        let desiredEN = rows(en, count: bounds.width < 540 ? 3 : 2)
-        let enHeight = session.originals ? min(desiredEN, h - rows(zh, count: 1) - 6) : 0
-        let zhHeight = h - enHeight - (session.originals ? 6 : 0)
+        let w = max(1, bounds.width - 14)
+        let enMin = originals ? ceil(en.ascender - en.descender + en.leading) + 2 : 0
+        let zhMin = ceil(zh.ascender - zh.descender + zh.leading) + 2
+        let gap: CGFloat = bounds.height < 110 ? 1 : 6
+        let minimum = enMin + zhMin + (originals ? gap : 0)
+        let fullRow: CGFloat = originals ? 48 : 27
+        let compact = bounds.height < minimum + fullRow + gap
+        let row: CGFloat = compact ? 27 : fullRow
+        let prior = groups.dropLast()
+        let candidates = prior.filter { !compact || !$0.translation.isEmpty }
+        // At minimum height a pending English line can share the viewport with
+        // the previous translation. A separate marker identifies the new group.
+        let priority = candidates.filter { unread($0, at: time) }
+        let borrow = compact && originals && bounds.height < minimum + row + gap && (!priority.isEmpty || scrollOffset > 0 && !candidates.isEmpty)
+        let reserve = borrow ? enMin : minimum
+        let budget = max(0, bounds.height - reserve - gap)
+        let desired = height(style: style, originals: originals, width: bounds.width) - fullRow - 14
+        let maximum = max(0, Int((budget + 4) / (row + 4)))
+        let natural = Int((bounds.height - desired - 10) / (row + 4))
+        let capacity = min(maximum, max(1, natural, priority.count))
+        var selected = Array(priority.prefix(capacity))
+        if scrollOffset > 0 { selected = [] }
+        for item in candidates.reversed().dropFirst(min(max(0, scrollOffset - 1), max(0, candidates.count - 1))) where selected.count < capacity {
+            if !selected.contains(where: { $0.id == item.id }) { selected.append(item) }
+        }
+        selected.sort { $0.id > $1.id }
+        waiting = (priority.count > capacity || borrow) && capacity > 0 && scrollOffset == 0
+        let count = selected.count
+        let rowSpace = CGFloat(count) * (row + 4) - 4
+        let available = count == 0 ? bounds.height : bounds.height - rowSpace - gap
+        let h = borrow ? enMin : min(desired, available)
+        let enHeight = originals ? min(h, max(enMin, min(rows(en, count: w < 540 ? 3 : 2), h - zhMin - gap))) : 0
+        let zhHeight = max(0, h - enHeight - (originals ? gap : 0))
+        focus.frame = NSRect(x: 0, y: bounds.height - h, width: bounds.width, height: h)
         english.frame = NSRect(x: 14, y: h - enHeight, width: w, height: enHeight)
         chinese.frame = NSRect(x: 14, y: 0, width: w, height: zhHeight)
-        marker.frame = NSRect(x: 0, y: 3, width: 3, height: h - 6)
-        english.isHidden = !session.originals
-        english.update(currentEN.isEmpty ? "" : currentEN + ellipsis, font: en, color: style.englishInk.color,
-                       animate: canMove && sameGroup, now: now)
-        chinese.update(currentZH.isEmpty && session.originals ? "" : currentZH + ellipsis, font: zh, color: style.chineseInk.color,
-                       animate: canMove && sameGroup, now: now)
-        tick()
+        marker.frame = NSRect(x: 0, y: 3, width: 3, height: max(0, h - 6))
+        english.isHidden = !originals
+        let suffix = current.finalized ? "" : "…"
+        english.update(originals ? current.source + suffix : "", font: en, color: style.englishInk.color, animate: animateText, now: time)
+        chinese.update(current.translation.isEmpty && originals ? "" : current.translation + suffix, font: zh,
+                       color: style.chineseInk.color, animate: animateText, now: time)
+        let visible = Set(selected.map(\.id) + (borrow ? [] : [current.id]))
+        for id in Array(highlights.keys) where !visible.contains(id) || paused { highlights[id]?.hide(at: time) }
+        if !paused && !borrow { highlights[current.id, default: CaptionHighlight()].show(current.translation, at: time) }
+        while history.count > count { history.removeLast().removeFromSuperview() }
+        while history.count < count {
+            let past = PastGroup()
+            history.append(past)
+            addSubview(past, positioned: .below, relativeTo: focus)
+        }
+        var top = bounds.height - h - min(14, max(gap, bounds.height - h - rowSpace))
+        var spare = max(0, top - rowSpace)
+        let shift = min(row + 4, max(0, bounds.height - h - top))
+        for (past, group) in zip(history, selected) {
+            if !paused { highlights[group.id, default: CaptionHighlight()].show(group.translation, at: time) }
+            let bilingual = originals && !compact
+            let enFont = NSFont.systemFont(ofSize: min(15, CGFloat(style.englishSize)))
+            let zhFont = NSFont.systemFont(ofSize: min(19, CGFloat(style.chineseSize)), weight: .medium)
+            let wrapEN = bilingual && spare >= 21 && (group.source as NSString).size(withAttributes: [.font: enFont]).width > w
+            let extraEN: CGFloat = wrapEN ? 21 : 0
+            spare -= extraEN
+            let wrapZH = !compact && spare >= 27 && (group.translation as NSString).size(withAttributes: [.font: zhFont]).width > w
+            let extraZH: CGFloat = wrapZH ? 27 : 0
+            spare -= extraZH
+            let height = row + extraEN + extraZH
+            if newFocus { past.shift = shift }
+            else { past.shift = min(past.shift, shift) }
+            past.restingY = top - height
+            past.frame = NSRect(x: 14, y: past.restingY, width: w, height: height)
+            past.show(group, style: style, originals: bilingual, compact: compact, enHeight: bilingual ? 21 + extraEN : 0, now: time)
+            top = past.restingY - 4
+        }
     }
 
     func reset() {
         timer?.invalidate()
         timer = nil
-        guard hasContent else { return }
         motion = CaptionMotion()
-        hasContent = false
-        history.clear()
-        outgoing.clear()
+        groups = []
+        highlights = [:]
+        history.forEach { $0.removeFromSuperview() }
+        history = []
         for line in [english, chinese] {
             line.update("", font: .systemFont(ofSize: 15), color: .white, animate: false, now: 0)
         }
     }
 
     @objc private func tick() {
-        let now = ProcessInfo.processInfo.systemUptime
-        let p = motion.progress(at: now)
-        // AppKit coordinates grow upwards. Move both history rows down together,
-        // and start the new group just above the same reading anchor each time.
-        let restingHeight = focusY - 14
-        let top = restingHeight + (1 - p) * (bounds.height - restingHeight)
-        // Start both languages at their reading baselines before closing the gap.
-        let gap = showsOriginal ? max(0, english.frame.height + 6 - 21) : 0
-        history.alphaValue = 0.38 + (1 - p) * 0.62
-        history.place(width: bounds.width - 14, top: top, gap: (1 - p) * gap)
-        if !outgoing.isHidden {
-            outgoing.alphaValue = 0.38 * (1 - p)
-            outgoing.setFrameOrigin(NSPoint(x: 14, y: -p * (outgoing.frame.height + 8)))
-            if p == 1 { outgoing.clear() }
+        let time = now
+        let p = motion.progress(at: time)
+        if waiting && !paused && history.contains(where: { (highlights[$0.groupID]?.alpha(at: time, reduceMotion: reduced) ?? 0) < 1 }) {
+            arrange(at: time)
         }
-        focus.alphaValue = max(0, (p - 0.35) / 0.65)
-        focus.setFrameOrigin(NSPoint(x: 0, y: focusY + (1 - p) * 10))
-        let movingEN = english.step(now), movingZH = chinese.step(now)
-        if p == 1 && !movingEN && !movingZH {
+        var moving = p < 1
+        for past in history {
+            let alpha = highlights[past.groupID]?.alpha(at: time, reduceMotion: reduced) ?? 0.38
+            past.alphaValue = max(alpha, 1 - 0.62 * p)
+            past.setFrameOrigin(NSPoint(x: 14, y: past.restingY + (1 - p) * past.shift))
+            if alpha > 0.38 { moving = true }
+        }
+        let movingEN = english.step(time), movingZH = chinese.step(time)
+        if paused || (!moving && !movingEN && !movingZH) {
             timer?.invalidate()
             timer = nil
         } else if timer == nil {

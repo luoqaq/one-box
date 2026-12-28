@@ -7,13 +7,38 @@ class CaptionPanel: NSPanel {
 }
 
 private final class CaptionGrip: NSView {
-    var drag: ((CGFloat) -> Void)?
+    var edge: CaptionGripEdge?
+    var resize: ((NSRect, NSPoint) -> Void)?
+    var tracking: ((Bool) -> Void)?
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func resetCursorRects() { addCursorRect(bounds, cursor: drag == nil ? .openHand : .resizeLeftRight) }
+    var cursor: NSCursor {
+        let position: NSCursor.FrameResizePosition
+        switch edge {
+        case .left: position = .left
+        case .right: position = .right
+        case .top: position = .top
+        case .bottom: position = .bottom
+        case .topLeft: position = .topLeft
+        case .topRight: position = .topRight
+        case .bottomLeft: position = .bottomLeft
+        case .bottomRight: position = .bottomRight
+        case nil: return .openHand
+        }
+        return .frameResize(position: position, directions: .all)
+    }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: cursor) }
     override func mouseDown(with event: NSEvent) {
-        guard let drag else { window?.performDrag(with: event); return }
-        while let next = window?.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]), next.type != .leftMouseUp {
-            drag(NSEvent.mouseLocation.x)
+        guard let window else { return }
+        tracking?(true)
+        defer { tracking?(false); window.resetCursorRects() }
+        let start = window.convertPoint(toScreen: event.locationInWindow)
+        let frame = window.frame
+        while let next = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
+            let point = window.convertPoint(toScreen: next.locationInWindow)
+            let delta = NSPoint(x: point.x - start.x, y: point.y - start.y)
+            if let resize { resize(frame, delta) }
+            else { window.setFrameOrigin(NSPoint(x: frame.minX + delta.x, y: frame.minY + delta.y)) }
+            if next.type == .leftMouseUp { break }
         }
     }
 }
@@ -59,18 +84,24 @@ final class CaptionPanelController: NSObject {
     private let session: CaptionSession
     private var panel: CaptionPanel?
     private let status = NSTextField(labelWithString: "")
-    private let move = CaptionGrip(), left = CaptionGrip(), right = CaptionGrip()
+    private let move = CaptionGrip()
+    private let grips = CaptionGripEdge.allCases.map { edge in
+        let grip = CaptionGrip()
+        grip.edge = edge
+        return grip
+    }
+    private var dragging = false
     private let direction = NSTextField(labelWithString: "当前识别：英语 → 简体中文")
     private let original = CaptionButton(), edit = CaptionButton()
     private let reading = CaptionReadingView()
     private var editor: CaptionEditor?
     private let defaults: UserDefaults
     private var style: CaptionAppearance
-    private let play = CaptionButton(), stopButton = CaptionButton(), pin = CaptionButton(), closeButton = CaptionButton()
+    private let play = CaptionButton(), pin = CaptionButton(), closeButton = CaptionButton()
     private let settings = CaptionButton()
     private let body = NSTextField(wrappingLabelWithString: "")
     private var explained = false, confirming = false, pinned = true
-    private var lastActive = false, wasLive = false
+    private var lastActive = false
     var onActivity: (Bool) -> Void = { _ in }
     var onClose: () -> Void = {}
     var active: Bool { session.active }
@@ -80,6 +111,10 @@ final class CaptionPanelController: NSObject {
         self.style = CaptionAppearance(defaults: defaults)
         self.session = session ?? CaptionSession()
         super.init()
+    }
+
+    private func observe(_ panel: CaptionPanel) {
+        session.canClear = { [weak self] in self?.reading.canClear ?? true }
         self.session.changed = { [weak self] in self?.render() }
         let workspace = NSWorkspace.shared.notificationCenter
         for event in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
@@ -87,7 +122,16 @@ final class CaptionPanelController: NSObject {
         }
         workspace.addObserver(self, selector: #selector(render), name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(suspend), name: .init("com.apple.screenIsLocked"), object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(render), name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(constrain), name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(constrain), name: NSWindow.didChangeScreenNotification, object: panel)
+    }
+
+    @objc private func constrain() {
+        guard !dragging, let panel, let screen = panel.screen ?? NSScreen.main else { return }
+        let frame = CaptionGeometry.restore(panel.frame, screens: NSScreen.screens.map(\.visibleFrame), fallback: screen.visibleFrame)
+        if panel.frame != frame { panel.setFrame(frame, display: true) }
+        remember(panel)
+        render()
     }
 
     @objc private func suspend() { dismissEditor(); session.pause(clear: true) }
@@ -96,13 +140,23 @@ final class CaptionPanelController: NSObject {
         render()
         panel?.orderFrontRegardless()
     }
-    func stop() { confirming = false; session.stop() }
+    var activeAction: String { session.phase == .running ? "暂停实时字幕" : "取消启动实时字幕" }
+    func pauseOrCancel() {
+        if session.phase == .running { session.pause() }
+        else if active { session.stop() }
+    }
     func close() {
         guard let panel else { return }
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        DistributedNotificationCenter.default().removeObserver(self)
+        NotificationCenter.default.removeObserver(self)
         dismissEditor()
+        confirming = false
+        session.stop()
+        session.changed = {}
+        session.canClear = { true }
         reading.reset()
         remember(panel)
-        stop()
         panel.close()
         self.panel = nil
         pinned = true
@@ -115,14 +169,11 @@ final class CaptionPanelController: NSObject {
 
     private func makePanel() {
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main else { return }
-        let visible = screen.visibleFrame
-        var frame = NSRect(x: visible.midX - 310, y: visible.minY + 88, width: 620, height: 128)
-        if let saved = defaults.string(forKey: "captions.frame") {
-            let rect = NSRectFromString(saved)
-            if NSScreen.screens.contains(where: { $0.visibleFrame.intersects(rect) }) { frame = rect }
-        }
+        let saved = defaults.string(forKey: "captions.frame").map(NSRectFromString)
+        let frame = CaptionGeometry.restore(saved, screens: NSScreen.screens.map(\.visibleFrame), fallback: screen.visibleFrame)
         let panel = CaptionPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         self.panel = panel
+        observe(panel)
         panel.title = "实时字幕"
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
@@ -136,7 +187,6 @@ final class CaptionPanelController: NSObject {
         panel.contentView = root
         root.wantsLayer = true
         root.layer?.cornerRadius = 16
-        root.layer?.backgroundColor = NSColor(srgbRed: 25/255, green: 27/255, blue: 32/255, alpha: 0.97).cgColor
         direction.font = .systemFont(ofSize: 12, weight: .medium)
         direction.textColor = NSColor(white: 1, alpha: 0.84)
         root.addSubview(direction)
@@ -144,11 +194,20 @@ final class CaptionPanelController: NSObject {
         root.addSubview(move)
         root.addSubview(body)
         root.addSubview(reading)
-        root.addSubview(left)
-        root.addSubview(right)
         body.isSelectable = false
-        left.drag = { [weak self] x in self?.resize(x, left: true) }
-        right.drag = { [weak self] x in self?.resize(x, left: false) }
+        for grip in [move] + grips {
+            grip.tracking = { [weak self] active in
+                self?.dragging = active
+                if !active { self?.constrain() }
+            }
+            guard let edge = grip.edge else { continue }
+            grip.resize = { [weak self] frame, delta in
+                guard let self, let panel = self.panel, let visible = panel.screen?.visibleFrame else { return }
+                panel.setFrame(edge.resize(frame, delta: delta, in: visible), display: true)
+                self.render()
+            }
+            root.addSubview(grip)
+        }
         func bind(_ button: CaptionButton, _ action: @escaping (CaptionPanelController) -> Void) {
             button.isBordered = false
             button.target = button
@@ -159,21 +218,11 @@ final class CaptionPanelController: NSObject {
         bind(edit) { $0.toggleEditor() }
         bind(original) { $0.session.originals.toggle() }
         bind(play) { $0.toggle() }
-        bind(stopButton) { $0.stop() }
         bind(pin) { $0.pinned.toggle(); $0.render() }
         bind(closeButton) { $0.close() }
         bind(settings) { _ in
             NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
         }
-    }
-
-    private func resize(_ x: CGFloat, left: Bool) {
-        guard let panel else { return }
-        var f = panel.frame
-        f.size.width = min(960, max(480, left ? f.maxX - x : x - f.minX))
-        if left { f.origin.x = panel.frame.maxX - f.width }
-        panel.setFrame(f, display: false)
-        render()
     }
 
     private func toggleEditor() {
@@ -210,7 +259,7 @@ final class CaptionPanelController: NSObject {
     }
 
     private func toggle() {
-        if session.active { session.pause(); return }
+        if session.active { pauseOrCancel(); return }
         if !explained && !confirming { confirming = true; render(); return }
         confirming = false
         explained = true
@@ -220,92 +269,87 @@ final class CaptionPanelController: NSObject {
     @objc private func render() {
         if lastActive != active { lastActive = active; onActivity(active) }
         guard let panel, let visible = (panel.screen ?? NSScreen.main)?.visibleFrame else { return }
-        let width = min(visible.width, min(960, max(480, panel.frame.width)))
+        let width = panel.frame.width, height = panel.frame.height
+        panel.contentView?.layer?.backgroundColor = style.backgroundColor.cgColor
+        let compact = height < 180
         let inset: CGFloat = 16
+        let bottom: CGFloat = compact ? 7 : inset
+        let toolbar: CGFloat = compact ? 36 : 52
         let contentWidth = width - 2 * inset
-        let live = session.phase == .running || session.phase == .paused
-        let hasText = live && session.reading.current != nil
+        let hasText = session.reading.current != nil
         let showSettings = session.phase == .error(.permission) || session.phase == .error(.disconnected) || (session.quiet && !hasText)
-        let footer: CGFloat = showSettings ? 34 : 0
+        let footer: CGFloat = showSettings ? 28 : 0
         body.preferredMaxLayoutWidth = contentWidth
         body.attributedStringValue = instructions()
-        let h = live ? min(visible.height - 68, reading.height(style: style, originals: session.originals, width: contentWidth)) :
-            footer + max(42, ceil(body.intrinsicContentSize.height) + 2)
-        let height = 68 + h
-        let x = max(visible.minX, min(panel.frame.minX, visible.maxX - width))
-        let origin = live && wasLive ? panel.frame.maxY - height : panel.frame.minY
-        wasLive = live
-        let y = max(visible.minY, min(origin, visible.maxY - height))
-        let frame = NSRect(x: x, y: y, width: width, height: height)
-        if panel.frame != frame { panel.setFrame(frame, display: true) }
+        let h = max(0, height - toolbar - bottom)
         panel.level = pinned ? .floating : .normal
         body.isHidden = hasText
-        let messageHeight = min(h - footer, ceil(body.intrinsicContentSize.height) + 2)
-        body.frame = NSRect(x: inset, y: inset + h - messageHeight, width: contentWidth, height: messageHeight)
+        let messageHeight = min(max(0, h - footer), ceil(body.intrinsicContentSize.height) + 2)
+        body.frame = NSRect(x: inset, y: bottom + h - messageHeight, width: contentWidth, height: messageHeight)
         reading.isHidden = !hasText
         if hasText {
-            reading.frame = NSRect(x: inset, y: inset, width: contentWidth, height: h)
+            reading.frame = NSRect(x: inset, y: bottom, width: contentWidth, height: h)
             reading.update(session, style: style, reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
         } else { reading.reset() }
         edit.configure("编辑字幕外观", icon: "slider.horizontal.3", selected: editor != nil)
         edit.setAccessibilityValue(editor != nil ? "已开" : "已关")
         settings.isHidden = !showSettings
         settings.configure("打开录屏与系统录音设置", title: "去系统设置 ↗")
-        settings.frame = NSRect(x: inset, y: 12, width: 106, height: 26)
-        left.frame = NSRect(x: 0, y: 0, width: 8, height: height)
-        right.frame = NSRect(x: width - 8, y: 0, width: 8, height: height)
+        settings.frame = NSRect(x: inset, y: bottom, width: 106, height: 26)
+        for grip in grips { grip.frame = grip.edge!.region(in: panel.frame.size) }
         original.configure(session.originals ? "隐藏原文" : "显示原文", title: "原文", selected: session.originals)
         original.setAccessibilityLabel("显示原文")
         original.setAccessibilityValue(session.originals ? "已开" : "已关")
         let retry: Bool
         if case .error = session.phase { retry = true } else { retry = false }
-        let action = confirming ? "继续" : retry ? "重试" : session.phase == .paused ? "恢复" : "开始"
-        play.configure(confirming ? "继续并请求系统录音" : active ? "暂停字幕" : retry ? "重试" : "开始字幕",
-                       title: active ? "" : "▶ " + action, icon: active ? "pause.fill" : nil)
-        play.isEnabled = session.phase != .preparing && session.phase != .authorizing
-        stopButton.configure(confirming ? "取消" : "停止字幕", icon: "stop.fill")
+        let running = session.phase == .running
+        let action = active ? "取消" : confirming || session.phase == .paused ? "继续" : retry ? "重试" : "开始"
+        play.configure(confirming ? "继续并请求系统录音" : active ? activeAction : action + "字幕",
+                       title: running ? "" : active ? action : "▶ " + action, icon: running ? "pause.fill" : nil)
         pin.configure(pinned ? "取消置顶" : "置顶", icon: pinned ? "pin.fill" : "pin", selected: pinned)
         pin.setAccessibilityValue(pinned ? "已开" : "已关")
         closeButton.configure("关闭字幕", icon: "xmark")
         var edge = width - inset
-        for (button, size) in [(closeButton, 27), (pin, 27), (stopButton, 27), (play, active ? 27 : 52), (original, 62), (edit, 27)] {
+        for (button, size) in [(closeButton, 27), (pin, 27), (play, running ? 27 : 56), (original, 62), (edit, 27)] {
             edge -= CGFloat(size)
-            button.frame = NSRect(x: edge, y: height - 40, width: CGFloat(size), height: 26)
+            button.frame = NSRect(x: edge, y: height - (compact ? 33 : 40), width: CGFloat(size), height: 26)
             edge -= 6
         }
         if let editor { positionEditor(editor, panel: panel, visible: visible) }
         direction.stringValue = width < 530 ? "当前识别：英语" : "当前识别：英语 → 简体中文"
         let directionWidth = ceil(direction.intrinsicContentSize.width)
-        direction.frame = NSRect(x: edge - directionWidth, y: height - 36, width: directionWidth, height: 18)
-        edge -= directionWidth + 6
+        direction.isHidden = edge - directionWidth < inset + 90
+        let labelY = height - (compact ? 29 : 36)
+        direction.frame = NSRect(x: edge - directionWidth, y: labelY, width: directionWidth, height: 18)
+        if !direction.isHidden { edge -= directionWidth + 6 }
         status.font = .systemFont(ofSize: 12, weight: .medium)
         status.textColor = retry ? .systemOrange : active ? NSColor(srgbRed: 0.54, green: 0.81, blue: 0.73, alpha: 1) : .lightGray
         status.stringValue = "●  " + (confirming ? "请确认" : session.delayed ? "稍有延迟" : session.status)
-        status.frame = NSRect(x: inset, y: height - 36, width: edge - inset, height: 18)
-        move.frame = NSRect(x: inset, y: height - 46, width: edge - inset, height: 42)
+        status.frame = NSRect(x: inset, y: labelY, width: edge - inset, height: 18)
+        move.frame = NSRect(x: inset, y: height - toolbar, width: edge - inset, height: toolbar - 7)
     }
 
     private func instructions() -> NSAttributedString {
         let block = NSMutableAttributedString()
         func add(_ text: String, size: CGFloat = 15, alpha: CGFloat = 0.76) {
             let style = NSMutableParagraphStyle()
-            style.lineSpacing = 3
+            style.lineSpacing = 2
             style.paragraphSpacing = 4
             style.lineBreakMode = .byWordWrapping
             block.append(NSAttributedString(string: (block.length > 0 ? "\n" : "") + text, attributes: [
-                .font: NSFont.systemFont(ofSize: size, weight: size > 18 ? .medium : .regular),
+                .font: NSFont.systemFont(ofSize: (panel?.frame.height ?? 0) < 180 ? min(size, 13) : size, weight: size > 18 ? .medium : .regular),
                 .foregroundColor: NSColor(white: 1, alpha: alpha), .paragraphStyle: style]))
         }
         if confirming {
             let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "OneBox"
-            add("请先关闭无关音源。点「▶ 继续」后，如系统询问，请确认申请方为「" + appName + "」，仅需系统录音。点 ■ 取消。")
+            add("请先关闭无关音源。点「▶ 继续」后，如系统询问，请确认申请方为「" + appName + "」，仅需系统录音。点 × 取消。")
             return block
         }
         switch session.phase {
         case .idle:
             add("尚未听取声音。点「▶ 开始」并确认后，将听取 Mac 所有应用的声音，可能包含通知和通话。仅本机处理，不保存。")
-        case .preparing: add("正在准备本地识别与翻译… 点 ■ 可取消。")
-        case .authorizing: add("正在连接系统声音。如系统询问，请确认申请方和仅录音权限。等待 60 秒后将停止，点 ■ 可提前取消。")
+        case .preparing: add("正在准备本地识别与翻译… 点「取消」可停止。")
+        case .authorizing: add("正在连接系统声音。如系统询问，请确认申请方和仅录音权限。等待 60 秒后将停止，可提前取消。")
         case .stopped: add("已停止。点 ▶ 开始新的字幕。")
         case .paused: if block.length == 0 { add("已暂停。点 ▶ 从现在继续。") }
         case .error(let error): add(error.message)
@@ -325,5 +369,5 @@ final class CaptionPreviewDelegate: NSObject, NSApplicationDelegate {
         captions.onClose = { NSApp.terminate(nil) }
         captions.show()
     }
-    func applicationWillTerminate(_ notification: Notification) { captions.stop(); LocalTranslation.shutdown() }
+    func applicationWillTerminate(_ notification: Notification) { captions.onClose = {}; captions.close(); LocalTranslation.shutdown() }
 }

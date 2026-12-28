@@ -22,12 +22,12 @@ final class InferenceProcesses {
         }
     }
 
-    func launch(_ file: URL, _ arguments: [String], stdin: Pipe? = nil, stdout: Pipe? = nil) throws -> Process {
+    func launch(_ file: URL, _ arguments: [String], stdin: Pipe? = nil, stdout: Pipe? = nil, workingDirectory: URL? = nil) throws -> Process {
         let process = Process()
         process.executableURL = file
         process.arguments = arguments
         process.environment = ["HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin", "TMPDIR": directory.path]
-        process.currentDirectoryURL = directory
+        process.currentDirectoryURL = workingDirectory ?? directory
         process.standardInput = stdin ?? FileHandle.nullDevice
         process.standardOutput = stdout ?? FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
@@ -40,13 +40,20 @@ final class InferenceProcesses {
         return process
     }
 
-    func request(_ endpoint: String, body: Data? = nil, timeout: Int = 6) throws -> [String: Any] {
+    func request(_ endpoint: String, body: Data? = nil, timeout: Int = 6, owner: InferenceProcesses? = nil) throws -> [String: Any] {
         let source = Pipe(), sink = Pipe()
         var args = ["-q", "--silent", "--fail", "--max-time", String(timeout), "--noproxy", "*", "--unix-socket", "./hy.sock",
                     "http://localhost/" + endpoint]
         if body != nil { args += ["-H", "Content-Type: application/json", "--data-binary", "@-"] }
-        let curl = try launch(URL(fileURLWithPath: "/usr/bin/curl"), args, stdin: source, stdout: sink)
-        defer { lock.withLock { children.removeAll { $0 === curl } } }
+        // The socket belongs to the pool. The client belongs to the requesting run.
+        let client = owner ?? self
+        let curl = try client.launch(URL(fileURLWithPath: "/usr/bin/curl"), args, stdin: source, stdout: sink, workingDirectory: directory)
+        defer {
+            client.lock.withLock {
+                if curl.isRunning { curl.terminate() }
+                client.children.removeAll { $0 === curl }
+            }
+        }
         if let body { try source.fileHandleForWriting.write(contentsOf: body) }
         try source.fileHandleForWriting.close()
         let data = try sink.fileHandleForReading.readToEnd() ?? Data()
@@ -61,7 +68,10 @@ final class InferenceProcesses {
         guard !cancelled else { lock.unlock(); return }
         cancelled = true
         // These are disposable, session-owned processes. Interrupt even a blocked GPU load or pipe read.
-        for child in children where child.isRunning { kill(child.processIdentifier, SIGKILL) }
+        for child in children where child.isRunning {
+            if child.executableURL?.path == "/usr/bin/curl" { child.terminate() }
+            else { kill(child.processIdentifier, SIGKILL) }
+        }
         children.removeAll()
         lock.unlock()
         if ownsDirectory { try? FileManager.default.removeItem(at: directory) }

@@ -78,7 +78,9 @@ struct CaptionSessionTests {
         #expect(session.draft.contains("Hel") && session.pairs.first?.source == "Yes!")
         first.emit(.hypothesis("Yes! Hello.", 2, true))
         await rig.drain()
+        let snapshot = session.groups
         session.pause()
+        #expect(session.groups == snapshot && session.reading.current?.source == "Hello.")
         #expect(first.stops == 1 && session.draft.isEmpty && session.pairs.count == 1)
         first.emit(.translated(2, "迟到"))
         #expect(session.phase == .paused && rig.runs.count == 1)
@@ -86,6 +88,9 @@ struct CaptionSessionTests {
         let second = try #require(rig.runs.last)
         await rig.drain()
         #expect(second.language == .english && second.submitted.isEmpty)
+        second.emit(.fade)
+        await rig.drain()
+        #expect(session.groups == snapshot)
         #expect(session.pairs.count == 1 && session.pairs.last?.translation == "是！")
         #expect(session.language == .english && session.phase == .running)
         session.stop()
@@ -132,8 +137,8 @@ struct CaptionSessionTests {
             run.emit(.translated(id, String(id)))
             await rig.drain()
         }
-        #expect(session.pairs.map(\.source) == ["Two!", "Three!"])
-        #expect(session.pairs.map(\.translation) == ["2", "3"])
+        #expect(session.pairs.map(\.source) == ["One!", "Two!", "Three!"])
+        #expect(session.pairs.map(\.translation) == ["1", "2", "3"])
         session.pause(clear: true)
         #expect(session.pairs.isEmpty && session.phase == .paused && run.stops == 1)
     }
@@ -227,8 +232,8 @@ struct CaptionSessionTests {
         run.emit(.hypothesis("To get together with friends and share our favorite food before", 2.3, false))
         await rig.drain()
         #expect(session.pairs.isEmpty && session.draftTranslation == "与朋友相聚")
-        #expect(run.submitted.last?.source == "and share our favorite food")
-        run.emit(.translated(2, "分享美食"))
+        #expect(run.submitted.last?.source == "To get together with friends and share our favorite food")
+        run.emit(.translated(2, "与朋友相聚，分享美食"))
         await rig.drain()
         session.originals = false
         #expect(session.draft.isEmpty && session.draftTranslation == "与朋友相聚，分享美食")
@@ -277,6 +282,87 @@ struct CaptionSessionTests {
             _ = split.update(text, at: 0, final: false)
             #expect(split.preview(after: "", previous: text, at: 2) == nil)
         }
+    }
+
+    @Test func stableClauseAndRevisionRollback() async throws {
+        let rig = Rig(), session = rig.session
+        session.play()
+        let run = try #require(rig.runs.first)
+        let prefix = "We wonder whether the new computer system"
+        run.emit(.hypothesis(prefix, 0, false))
+        run.emit(.hypothesis(prefix + " will actually", 1.5, false))
+        await rig.drain()
+        let original = try #require(session.reading.current)
+        #expect(original.id > 0 && run.submitted.map(\.source) == [prefix])
+        run.emit(.hypothesis("We wonder whether the old computer system", 1.6, false))
+        run.emit(.hypothesis(prefix, 1.7, false))
+        run.emit(.hypothesis(prefix + " will", 1.8, false))
+        run.emit(.translated(1, "旧译"))
+        await rig.drain()
+        #expect(session.reading.current?.revision == original.revision + 1)
+        #expect(session.draftTranslation.isEmpty && run.submitted.count == 2)
+        run.emit(.translated(2, "我们想知道新计算机系统"))
+        run.emit(.hypothesis(prefix + " will work. Next", 3, false))
+        await rig.drain()
+        #expect(session.reading.previous?.id == original.id)
+        #expect(session.reading.previous?.translation == "我们想知道新计算机系统")
+        run.emit(.translated(3, "定稿"))
+        run.emit(.translated(2, "过期"))
+        await rig.drain()
+        #expect(session.reading.previous?.translation == "定稿" && session.reading.current?.source == "Next")
+        session.stop()
+    }
+
+    @Test func punctuationConfirmsShortSentenceBeforeFocusSwitch() async throws {
+        let rig = Rig(), session = rig.session
+        session.play()
+        let run = try #require(rig.runs.first)
+        run.emit(.hypothesis("We have to wait", 0, false))
+        run.emit(.hypothesis("We have to wait.", 0.6, false))
+        await rig.drain()
+        #expect(run.submitted.map(\.source) == ["We have to wait"])
+        run.emit(.translated(1, "我们必须等"))
+        await rig.drain()
+        #expect(session.reading.current?.translation == "我们必须等")
+        run.emit(.hypothesis("We have to wait. I", 0.8, false))
+        await rig.drain()
+        #expect(session.reading.previous?.translation == "我们必须等")
+        #expect(run.submitted.last?.source == "We have to wait.")
+        session.stop()
+    }
+
+    @Test func oldExtensionCannotOverwriteRestoredPrefix() async throws {
+        let rig = Rig(), session = rig.session
+        session.play()
+        let run = try #require(rig.runs.first)
+        let first = "To get together with friends"
+        let longer = first + " and share our favorite food"
+        run.emit(.hypothesis(first, 0, false))
+        run.emit(.hypothesis(first + " and", 1, false))
+        run.emit(.translated(1, "与朋友相聚"))
+        run.emit(.hypothesis(longer, 2, false))
+        run.emit(.hypothesis(longer + " before", 2.3, false))
+        await rig.drain()
+        #expect(run.submitted.last?.source == longer)
+        run.emit(.hypothesis("To work together with friends", 2.4, false))
+        run.emit(.hypothesis(longer + " before class", 2.5, false))
+        run.emit(.translated(2, "分享美食"))
+        await rig.drain()
+        #expect(session.reading.current?.translation.isEmpty == true)
+        #expect(session.reading.current?.revision == 1)
+        session.pause()
+        let frozen = session.groups
+        session.play()
+        rig.runs.last?.emit(.fade)
+        await rig.drain()
+        #expect(session.groups == frozen && !frozen.isEmpty)
+        session.stop()
+    }
+
+    @Test func correctedSealedLengthDoesNotShiftNextGroup() {
+        var split = Segmenter()
+        #expect(split.update("It works. Next", at: 0, final: false) == ["It works."])
+        #expect(split.update("It actually works. Next line.", at: 1, final: true) == ["Next line."])
     }
 
     @Test func segmentation() {

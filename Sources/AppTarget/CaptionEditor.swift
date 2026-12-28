@@ -1,6 +1,12 @@
 import AppKit
 import LiveCaptions
 
+extension CaptionAppearance {
+    var backgroundColor: NSColor {
+        NSColor(srgbRed: 25/255, green: 27/255, blue: 32/255, alpha: CGFloat(backgroundOpacity) / 100)
+    }
+}
+
 extension CaptionInk {
     var color: NSColor {
         NSColor(srgbRed: CGFloat(rgb >> 16) / 255, green: CGFloat((rgb >> 8) & 255) / 255,
@@ -29,13 +35,14 @@ final class CaptionEditor: CaptionPanel {
     private var style: CaptionAppearance
     private let apply: (CaptionAppearance) -> Void
     private var refresh: [() -> Void] = []
+    private let backdrop = NSView(frame: NSRect(x: 14, y: 251, width: 308, height: 78))
     private let sample = NSTextField(labelWithString: "")
 
     init(style: CaptionAppearance, apply: @escaping (CaptionAppearance) -> Void,
          dismiss: @escaping () -> Void) {
         self.style = style
         self.apply = apply
-        super.init(contentRect: NSRect(x: 0, y: 0, width: 336, height: 340),
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 336, height: 384),
                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         title = "字幕外观"
         isReleasedWhenClosed = false
@@ -70,17 +77,15 @@ final class CaptionEditor: CaptionPanel {
             root.addSubview(b)
             return b
         }
-        _ = label("字幕外观", NSRect(x: 18, y: 296, width: 90, height: 26), 17)
-        _ = button("恢复默认", NSRect(x: 194, y: 296, width: 76, height: 27)) { [weak self] in
+        _ = label("字幕外观", NSRect(x: 18, y: 340, width: 90, height: 26), 17)
+        _ = button("恢复默认", NSRect(x: 194, y: 340, width: 76, height: 27)) { [weak self] in
             self?.style = CaptionAppearance()
             self?.commit()
         }
-        let close = button("关闭外观设置", NSRect(x: 289, y: 296, width: 27, height: 27), dismiss)
+        let close = button("关闭外观设置", NSRect(x: 289, y: 340, width: 27, height: 27), dismiss)
         close.configure("关闭外观设置", icon: "xmark")
-        let backdrop = NSView(frame: NSRect(x: 14, y: 207, width: 308, height: 78))
         backdrop.wantsLayer = true
         backdrop.layer?.cornerRadius = 9
-        backdrop.layer?.backgroundColor = NSColor(srgbRed: 0.075, green: 0.08, blue: 0.095, alpha: 1).cgColor
         root.addSubview(backdrop)
         sample.alignment = .center
         sample.maximumNumberOfLines = 2
@@ -122,13 +127,35 @@ final class CaptionEditor: CaptionPanel {
                 }
             }
         }
-        row("英文", 134, CaptionAppearance.englishRange, \.englishSize, \.englishInk)
-        row("中文", 56, CaptionAppearance.chineseRange, \.chineseSize, \.chineseInk)
-        let hint = label("深色背景高对比配色 · 调整后自动保存", NSRect(x: 14, y: 15, width: 308, height: 20), 12, 0.7)
+        row("英文", 178, CaptionAppearance.englishRange, \.englishSize, \.englishInk)
+        row("中文", 100, CaptionAppearance.chineseRange, \.chineseSize, \.chineseInk)
+        _ = label("不透明度", NSRect(x: 18, y: 54, width: 60, height: 21), 14)
+        let opacity = CaptionSlider(frame: NSRect(x: 80, y: 54, width: 177, height: 22))
+        opacity.minValue = 0
+        opacity.maxValue = 100
+        opacity.isContinuous = true
+        opacity.trackFillColor = CaptionInk.mint.color
+        opacity.setAccessibilityLabel("背景不透明度")
+        opacity.target = self
+        opacity.action = #selector(setOpacity(_:))
+        root.addSubview(opacity)
+        let percent = label("", NSRect(x: 261, y: 54, width: 55, height: 21), 13, 0.88)
+        percent.alignment = .right
+        refresh.append { [weak self] in
+            guard let self else { return }
+            opacity.integerValue = self.style.backgroundOpacity
+            percent.stringValue = "\(self.style.backgroundOpacity)%"
+            opacity.setAccessibilityValueDescription(percent.stringValue)
+        }
+        let hint = label("字号、颜色和背景调整后自动保存", NSRect(x: 14, y: 15, width: 308, height: 20), 12, 0.7)
         hint.alignment = .center
         updatePreview()
     }
 
+    @objc private func setOpacity(_ sender: NSSlider) {
+        style.backgroundOpacity = Int(sender.doubleValue.rounded())
+        commit()
+    }
     @objc private func setSize(_ sender: NSSlider) {
         let points = Int(sender.doubleValue.rounded())
         if sender.tag == 0 { style.englishSize = points } else { style.chineseSize = points }
@@ -136,6 +163,7 @@ final class CaptionEditor: CaptionPanel {
     }
     private func commit() { updatePreview(); apply(style) }
     private func updatePreview() {
+        backdrop.layer?.backgroundColor = style.backgroundColor.cgColor
         refresh.forEach { $0() }
         let alignment = NSMutableParagraphStyle()
         alignment.alignment = .center

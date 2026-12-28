@@ -21,23 +21,38 @@ struct AudioActivity {
     }
 }
 
+protocol CaptionInference: AnyObject {
+    var running: Bool { get }
+    var stopped: Bool { get }
+    func prepare(_ language: CaptionLanguage) throws
+    func push(_ samples: [Float], result: (String, Bool) -> Void) throws
+    func translate(_ text: String) throws -> String
+    func stop()
+}
+
+extension LocalInference: CaptionInference {}
+
 final class LiveRun: CaptionRun {
-    private let inference: LocalInference
+    private let inference: CaptionInference
     private let audio: CaptionAudioSource
     private let heartbeat = NSLock()
     private var lastProgress = 0.0
-    private var send: (CaptionEvent) -> Void = { _ in }
+    private let callbackLock = NSLock()
+    private var callback: ((CaptionEvent) -> Void)?
+    private func send(_ event: CaptionEvent) {
+        callbackLock.withLock { callback }?(event)
+    }
     private var timeout: DispatchWorkItem?
     private let worker = DispatchQueue(label: "OneBox.captions.audio", qos: .userInitiated)
     private let translations = DispatchQueue(label: "OneBox.captions.text", qos: .userInitiated)
 
-    init(audio: CaptionAudioSource = SystemAudio(), inference: LocalInference = LocalInference()) {
+    init(audio: CaptionAudioSource = SystemAudio(), inference: CaptionInference = LocalInference()) {
         self.audio = audio
         self.inference = inference
     }
 
     func start(language: CaptionLanguage, send: @escaping (CaptionEvent) -> Void) {
-        self.send = send
+        callbackLock.withLock { callback = send }
         let deadline = DispatchWorkItem { [weak self] in self?.send(.failure(.models)) }
         timeout = deadline
         DispatchQueue.main.asyncAfter(deadline: .now() + 60, execute: deadline)
@@ -47,13 +62,13 @@ final class LiveRun: CaptionRun {
                 try inference.prepare(language)
                 deadline.cancel()
                 guard !inference.stopped else { return }
-                send(.authorizing)
+                self.send(.authorizing)
                 try audio.start()
                 guard !inference.stopped else { return }
-                send(.ready)
+                self.send(.ready)
                 try pump(audio)
             } catch {
-                if !inference.stopped { send(.failure(error as? CaptionError ?? .models)) }
+                if !inference.stopped { self.send(.failure(error as? CaptionError ?? .models)) }
             }
         }
     }
@@ -118,6 +133,7 @@ final class LiveRun: CaptionRun {
     }
 
     func stop() {
+        callbackLock.withLock { callback = nil }
         timeout?.cancel()
         timeout = nil
         audio.cancel()
