@@ -628,6 +628,93 @@ struct CaptionSessionTests {
         session.stop()
     }
 
+    @Test(arguments: [false, true])
+    func insertingBeforeInflightSealNeverEvictsActiveDraft(hasReadHistory: Bool) async throws {
+        let rig = Rig(), session = rig.session
+        session.hasRead = { $0.translation.isEmpty || (hasReadHistory && $0.id == 1) }
+        session.play()
+        let run = try #require(rig.runs.first)
+        for i in 1...30 {
+            run.emit(.hypothesis("Line \(i)!", Double(i), true))
+            run.emit(.translated(i, "字幕\(i)"))
+            await rig.drain()
+        }
+        let history = session.pairs
+        #expect(history.count == 30)
+        run.emit(.hypothesis("Go! Tail", 31, false))
+        await rig.drain()
+        let go = try #require(session.reading.previous)
+        let tail = try #require(session.reading.current)
+        #expect(run.submitted.count == 31 && run.submitted.last?.source == "Go!")
+        run.emit(.hypothesis("Wait! Go! Tail", 32, false))
+        await rig.drain()
+        #expect(session.reading.current == tail)
+        #expect(session.groups.count <= 32 && session.groups.count == Set(session.groups.map(\.id)).count)
+        if hasReadHistory {
+            #expect(session.phase == .running && session.reading.previous == go)
+        } else {
+            #expect(session.phase == .error(.overloaded) && run.stops == 1)
+            #expect(session.pairs == history)
+        }
+        run.emit(.translated(31, "走"))
+        run.emit(.translated(32, "等待"))
+        await rig.drain()
+        #expect(session.groups.allSatisfy { $0.translation != "走" || $0.source == "Go!" })
+        run.emit(.hypothesis("Wait! Go! Tail.", 33, true))
+        await rig.drain()
+        for id in 33...37 {
+            run.emit(.translated(id, id == 33 ? "尾句" : "重复"))
+            await rig.drain()
+        }
+        run.emit(.translated(31, "旧走"))
+        run.emit(.translated(32, "旧等待"))
+        run.emit(.translated(33, "旧尾句"))
+        await rig.drain()
+        #expect(run.submitted.count == (hasReadHistory ? 33 : 31))
+        if hasReadHistory {
+            #expect(run.submitted.suffix(3).map(\.source) == ["Go!", "Wait!", "Tail."])
+            #expect(session.pairs.suffix(3).map(\.source) == ["Wait!", "Go!", "Tail."])
+            #expect(session.pairs.suffix(3).map(\.translation) == ["等待", "走", "尾句"])
+            #expect(session.reading.previous?.id == go.id && session.reading.current?.id == tail.id)
+            #expect(Array(session.pairs.prefix(29)) == Array(history.dropFirst()))
+        } else {
+            #expect(session.pairs == history && session.reading.current == tail)
+            session.hasRead = { $0.id == 1 }
+            session.play()
+            let resumed = try #require(rig.runs.last)
+            run.emit(.translated(31, "过期"))
+            resumed.emit(.hypothesis("Fresh!", 1, true))
+            await rig.drain()
+            let fresh = try #require(resumed.submitted.first)
+            resumed.emit(.translated(fresh.id, "新句"))
+            await rig.drain()
+            #expect(session.phase == .running && session.reading.current?.translation == "新句")
+            #expect(session.pairs.dropLast() == history[...])
+            #expect(resumed.submitted.count == 1)
+        }
+        session.stop()
+    }
+
+    @Test func callbacksBelongToOneStartEvenWhenRunObjectIsReused() async throws {
+        let rig = Rig(), run = StubRun()
+        let session = CaptionSession(defaults: rig.defaults) { run }
+        session.play()
+        let old = run.emit
+        run.emit(.hypothesis("First!", 0, true))
+        await rig.drain()
+        session.pause()
+        session.play()
+        run.emit(.hypothesis("Second!", 0, true))
+        old(.hypothesis("Unrelated!", 2, true))
+        old(.translated(2, "旧代"))
+        run.emit(.translated(2, "第二句"))
+        await rig.drain()
+        #expect(session.groups.map(\.source) == ["First!", "Second!"])
+        #expect(session.pairs.map(\.translation) == ["第二句"])
+        #expect(run.submitted.count == 2)
+        session.stop()
+    }
+
     @Test func segmentation() {
         var split = Segmenter()
         #expect(split.update("It costs 3.14 dollars. Do", at: 1, final: false) == ["It costs 3.14 dollars."])

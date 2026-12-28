@@ -184,7 +184,7 @@ public final class CaptionSession {
     public var pairs: [CaptionSegment] { groups.filter(\.finalized) }
     public var draft: String { originals ? splitter.draft.trimmingCharacters(in: .whitespaces) : "" }
     public var frozen: String { originals ? pending.first?.source ?? "" : "" }
-    public var draftTranslation: String { draftID == nil ? "" : groups.last?.translation ?? "" }
+    public var draftTranslation: String { activeDraft?.translation ?? "" }
     public var reading: (current: CaptionSegment?, previous: CaptionSegment?) {
         (groups.last, groups.dropLast().last)
     }
@@ -205,7 +205,19 @@ public final class CaptionSession {
     }
     private var flight: Request?
     private var candidate: CaptionSegment?
-    private var draftID: Int?
+    private struct DraftKey {
+        let generation: Int
+        let id: Int
+        var revision: Int
+    }
+    private var generation = 0
+    private var draftKey: DraftKey?
+    private var activeDraft: CaptionSegment? {
+        guard run != nil, let key = draftKey, key.generation == generation,
+              let last = groups.last, last.id == key.id, last.revision == key.revision,
+              !last.finalized, !pending.contains(where: { $0.id == last.id }) else { return nil }
+        return last
+    }
     private var submitted = "", displayed = ""
     private var latestTime = 0.0
     private var submittedAt = -Double.infinity
@@ -247,13 +259,15 @@ public final class CaptionSession {
     public func play() {
         guard !active else { return }
         let next = makeRun()
+        generation += 1
+        let ticket = generation
         run = next
         awaitingFreshAudio = !groups.isEmpty
         phase = .preparing
         changed()
         next.start(language: language) { [weak self, weak next] event in
             DispatchQueue.main.async { [weak self, weak next] in
-                guard let self, let next, self.run === next else { return }
+                guard let self, let next, self.generation == ticket, self.run === next else { return }
                 self.receive(event)
             }
         }
@@ -304,7 +318,7 @@ public final class CaptionSession {
         case .sound: quiet = false
         case .delay(let flag): delayed = flag
         case .fade:
-            if !awaitingFreshAudio && pending.isEmpty && draftID == nil && canClear() && ProcessInfo.processInfo.systemUptime - lastTranslation >= CaptionHighlight.readingTime { groups = [] }
+            if !awaitingFreshAudio && pending.isEmpty && draftKey == nil && canClear() && ProcessInfo.processInfo.systemUptime - lastTranslation >= CaptionHighlight.readingTime { groups = [] }
         case .failure(let error): return end(.error(error))
         case let .hypothesis(text, at, final):
             let revised = splitter.revisesSeals(text)
@@ -330,12 +344,13 @@ public final class CaptionSession {
                     group.source = prefix
                     candidate = group
                 }
-            } else if draftID != nil {
+            } else if draftKey != nil {
+                guard activeDraft != nil else { return end(.error(.overloaded)) }
                 groups.removeLast()
                 resetDraft()
             }
             if let request = flight, !request.final,
-               !pending.isEmpty || request.group.id != draftID || request.group.revision != groups.last?.revision {
+               !pending.isEmpty || !supportsPreview(request.group) {
                 flight = nil
                 run?.cancelTranslation()
             }
@@ -345,17 +360,22 @@ public final class CaptionSession {
             guard let request = flight, request.id == id else { return }
             flight = nil
             let group = request.group
-            if let index = groups.firstIndex(where: { $0.id == group.id && $0.revision == group.revision }),
-               !groups[index].finalized, request.final || draftID == group.id {
-                if request.final {
-                    guard text != nil else { return end(.error(.translation)) }
+            if request.final {
+                // Consume a matching queue entry even if its destination is gone.
+                // A rejected callback must never resubmit the same final.
+                if pending.first == group {
                     pending.removeFirst()
-                    groups[index].finalized = true
-                } else if text != nil { displayed = group.source }
-                if let text {
-                    groups[index].translation = text
-                    lastTranslation = ProcessInfo.processInfo.systemUptime
+                    if let index = finalDestination(for: group) {
+                        guard let text else { return end(.error(.translation)) }
+                        groups[index].finalized = true
+                        groups[index].translation = text
+                        lastTranslation = ProcessInfo.processInfo.systemUptime
+                    }
                 }
+            } else if let text, supportsPreview(group) {
+                displayed = group.source
+                groups[groups.count - 1].translation = text
+                lastTranslation = ProcessInfo.processInfo.systemUptime
             }
             drain()
         }
@@ -366,7 +386,10 @@ public final class CaptionSession {
     // and reuse the affected IDs in order, invalidating every old revision.
     private func replaceSeals(with complete: [String]) -> Bool {
         var old = seals
-        if draftID != nil, let draft = groups.last { old.append(draft) }
+        if draftKey != nil {
+            guard let draft = activeDraft else { end(.error(.overloaded)); return false }
+            old.append(draft)
+        }
         let tail = splitter.draft.trimmingCharacters(in: .whitespaces)
         let sources = complete + (tail.isEmpty ? [] : [tail])
         // Align whole sentences. Unchanged matches, including repeated short
@@ -381,7 +404,7 @@ public final class CaptionSession {
         }
         var matches = Array(zip(seals.indices.filter { !removed.contains($0) },
                                 complete.indices.filter { !inserted.contains($0) }))
-        let retainDraft = draftID != nil && !tail.isEmpty && old.last?.source == tail
+        let retainDraft = draftKey != nil && !tail.isEmpty && old.last?.source == tail
         if retainDraft { matches.append((seals.count, complete.count)) }
         var anchors: [CaptionSegment] = []
         var invalid = Set<Int>(), replacements: [CaptionSegment] = []
@@ -412,20 +435,22 @@ public final class CaptionSession {
         groups.removeAll { invalid.contains($0.id) }
         if !retainDraft { resetDraft() }
         seals = Array(anchors.prefix(complete.count))
-        if !tail.isEmpty { draftID = anchors.last?.id }
+        if !tail.isEmpty, let draft = anchors.last {
+            draftKey = DraftKey(generation: generation, id: draft.id, revision: draft.revision)
+        }
         let order = Dictionary(uniqueKeysWithValues: anchors.enumerated().map { ($1.id, $0) })
         for group in replacements {
-            if group.id != draftID && pending.count >= 4 { end(.error(.overloaded)); return false }
+            if group.id != draftKey?.id && pending.count >= 4 { end(.error(.overloaded)); return false }
             if groups.count >= 32 && evictReadGroup() == nil { return false }
             let position = groups.firstIndex { order[$0.id, default: -1] > order[group.id, default: -1] } ?? groups.endIndex
             groups.insert(group, at: position)
-            if group.id != draftID { pending.append(group) }
+            if group.id != draftKey?.id { pending.append(group) }
         }
         return true
     }
 
     private func resetDraft() {
-        draftID = nil
+        draftKey = nil
         submitted = ""
         displayed = ""
         submittedAt = -.infinity
@@ -434,7 +459,12 @@ public final class CaptionSession {
 
     private func evictReadGroup() -> Int? {
         guard let index = groups.firstIndex(where: { group in
-            !pending.contains(where: { $0.id == group.id }) && (hasRead?(group) ?? canClear())
+            // Empty text can be marked read before its first translation. Only
+            // retired groups are disposable, never a live draft or its request.
+            guard group.id != draftKey?.id, group.id != flight?.group.id, group.id != candidate?.id,
+                  !pending.contains(where: { $0.id == group.id }),
+                  group.finalized || !seals.contains(where: { $0.id == group.id }) else { return false }
+            return hasRead?(group) ?? canClear()
         }) else {
             end(.error(.overloaded))
             return nil
@@ -444,28 +474,44 @@ public final class CaptionSession {
     }
 
     private func updateDraft(_ source: String) -> CaptionSegment? {
-        if draftID == nil {
+        if draftKey == nil {
+            if groups.count >= 32 && evictReadGroup() == nil { return nil }
             awaitingFreshAudio = false
             groupSequence += 1
-            draftID = groupSequence
-            if groups.count >= 32 && evictReadGroup() == nil { return nil }
+            draftKey = DraftKey(generation: generation, id: groupSequence, revision: 0)
             groups.append(CaptionSegment(id: groupSequence, source: source))
         }
-        let i = groups.count - 1
-        groups[i].source = source
+        guard var draft = activeDraft else { end(.error(.overloaded)); return nil }
+        draft.source = source
         func valid(_ prefix: String) -> Bool { Segmenter.supports(prefix, in: source) }
         if !valid(submitted) {
-            groups[i].revision += 1
+            draft.revision += 1
+            draftKey?.revision = draft.revision
             submitted = ""
             submittedAt = -.infinity
         }
-        if !valid(displayed) { displayed = ""; groups[i].translation = "" }
-        if let candidate, !valid(candidate.source) || candidate.revision != groups[i].revision { self.candidate = nil }
-        return groups[i]
+        if !valid(displayed) { displayed = ""; draft.translation = "" }
+        if let candidate, !valid(candidate.source) || candidate.revision != draft.revision { self.candidate = nil }
+        groups[groups.count - 1] = draft
+        return draft
+    }
+
+    private func supportsPreview(_ group: CaptionSegment) -> Bool {
+        guard let draft = activeDraft, draft.id == group.id, draft.revision == group.revision else { return false }
+        return Segmenter.supports(group.source, in: draft.source)
+    }
+
+    private func finalDestination(for group: CaptionSegment) -> Int? {
+        groups.firstIndex {
+            !$0.finalized && $0.id == group.id && $0.revision == group.revision && $0.source == group.source
+        }
     }
 
     private func drain() {
-        guard flight == nil, let group = pending.first ?? candidate else { return }
+        guard flight == nil else { return }
+        while let first = pending.first, finalDestination(for: first) == nil { pending.removeFirst() }
+        if let candidate, !supportsPreview(candidate) { self.candidate = nil }
+        guard let group = pending.first ?? candidate else { return }
         let final = !pending.isEmpty
         if !final {
             candidate = nil
