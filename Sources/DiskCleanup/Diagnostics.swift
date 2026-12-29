@@ -199,6 +199,7 @@ public enum MemorySampler {
     private var assertion: IOPMAssertionID = 0
     public var isEnabled: Bool { assertion != 0 }
     private init() {}
+    /// 手动开关只阻止系统空闲休眠，GUI 任务独立管理显示器断言。
     public func setEnabled(_ enabled: Bool) throws {
         if enabled && assertion == 0 {
             var id: IOPMAssertionID = 0

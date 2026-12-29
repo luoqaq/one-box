@@ -656,14 +656,14 @@ private struct AntiSleepTab: View {
                 Spacer()
                 OBBadge(text: model.awake ? "已开启" : "未开启", tone: model.awake ? .good : .neutral)
             }
-            Text("开启后阻止 Mac 空闲休眠与显示器休眠，便于本机任务和界面操作持续运行。仅本次 App 会话有效，退出 OneBox 时自动释放。")
+            Text("开启后阻止 Mac 因空闲进入休眠，显示器仍按系统设置熄屏。退出 OneBox 时自动关闭。")
                 .font(.system(size: 12))
                 .foregroundColor(OB.ink2)
                 .fixedSize(horizontal: false, vertical: true)
             SettingsCard {
                 SettingsRow(
                     title: "防休眠开关",
-                    desc: model.awake ? "已持有电源断言，空闲不会进入系统或显示器休眠" : "当前未持有电源断言，系统会按节能设置休眠"
+                    desc: model.awake ? "已阻止 Mac 空闲休眠" : "未阻止 Mac 空闲休眠"
                 ) {
                     OBToggle(isOn: model.awake) { model.setAwake(!model.awake) }
                 }
@@ -672,9 +672,9 @@ private struct AntiSleepTab: View {
                 Text("说明")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(OB.ink2)
-                Text("• 屏幕熄灭后不锁屏：需在「系统设置 → 锁定屏幕」把「显示器关闭后需要密码」设为「从不」。")
+                Text("• 脚本通过 --gui-task 运行时可按需唤屏，任务期间保持亮屏，无需打开此开关。")
                 Text("• 手动锁屏（⌃⌘Q）或合盖仍会锁定或休眠，不受此开关影响。")
-                Text("• 开启期间显示器保持点亮，耗电与屏幕损耗高于按空闲熄屏。")
+                Text("• 锁屏后需要本人解锁，任务无法自动解锁。")
             }
             .font(.system(size: 11.5))
             .foregroundColor(OB.ink3)

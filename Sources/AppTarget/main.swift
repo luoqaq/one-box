@@ -1,4 +1,11 @@
 import AppKit
+import DiskCleanup
+
+if CommandLine.arguments.dropFirst().first == "--gui-task" {
+    exit(MainActor.assumeIsolated {
+        KeepAwakeController.shared.runGUITask(Array(CommandLine.arguments.dropFirst(2)))
+    })
+}
 
 // OneBox 应用入口：菜单栏常驻；Dock 可见性由 AppSettings.showInDock 决定（默认隐藏）。
 let app = NSApplication.shared

@@ -43,6 +43,23 @@ open Scripts/build/OneBox.app
 
 图标已在 `Resources/`。首次签名会由 `Scripts/ensure-codesign-identity.sh` 在本机创建「OneBox Local」身份（仅本地开发用）。
 
+## 后台 GUI 任务
+
+手动防休眠仅阻止 Mac 空闲休眠，显示器仍可自然熄屏。需要操作界面时，脚本可以直接包装一条前台命令，无需打开手动开关。例如对指定测试窗口读取状态：
+
+```bash
+Scripts/build/OneBox.app/Contents/MacOS/OneBox --gui-task --timeout 600 -- \
+  orca computer get-app-state --app "pid:$TEST_PID" --window-id "$WINDOW_ID" --json
+```
+
+仅显式包装的命令生效。会话明确解锁且主显示器熄灭时，OneBox 请求唤屏一次，等屏幕亮起再启动命令。每个任务独立保持亮屏，最后一个任务退出后恢复系统策略。
+
+控制台和登录标记必须都是布尔值 true。会话字典的 `CGSSessionScreenIsLocked` 与 IORegistry 根节点的 `IOConsoleLocked` 至少一项须为布尔值 false，另一项只允许为 false 或缺失。任一为 true、类型异常、两项均缺失或已收到锁屏通知时拒绝执行。两个锁键的语义均无公开保证，尚未在本机真实锁屏时验证 IO 读数。
+
+执行端必须在每个 GUI 动作前自行检查锁态，例如使用带锁屏探针的 Orca。包装器在启动前检查，运行中监听锁屏通知并复查会话，检测到锁定或未知时结束受控进程组。检查和外部动作之间仍可能发生锁屏，包装器无法保证任意命令的每一步安全。只运行可信前台命令，禁止脱离进程组或转交其他服务后继续执行。进程组之外的任务无法由包装器回收。
+
+默认超时 900 秒，可设 1–86400 秒。参数格式错误返回 64。正常结束且会话仍明确解锁时透传命令退出码。锁屏或会话不可用时返回 `AUTH_REQUIRED`（77），需本人解锁后重新运行。唤屏失败返回 69，正常检测到任务超时返回 124，收到 INT、TERM 或 HUP 返回 130。守护进程异常退出，或包装器挂起导致守护进程触发兜底超时，包装器在能继续运行时返回 125。运行中检测到锁定、超时或取消会强制结束命令进程组。
+
 ## 划词翻译与实时字幕的本机模型
 
 仅 Apple Silicon 开发环境，需自行备好本机实验目录。默认读取 `$HOME/Projects/local-model-lab`，可用 `ONEBOX_CAPTIONS_LAB` 在构建和运行时指定同一路径。缺少文件不会自动下载或使用云服务。
