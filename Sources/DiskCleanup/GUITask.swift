@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import CoreGraphics
 import IOKit
 import IOKit.pwr_mgt
@@ -56,6 +57,7 @@ import IOKit.pwr_mgt
             if let result = status() {
                 // A lock and command completion can arrive in the same polling interval.
                 guard unlocked() else { throw Failure.authRequired }
+                guard !cancelled() else { throw Failure.cancelled }
                 return result
             }
             do { try check() } catch { stop(); throw error }
@@ -81,13 +83,18 @@ enum GUISession {
     }
 
     static func consoleLock(root: () -> io_registry_entry_t = { IORegistryGetRootEntry(kIOMainPortDefault) },
-                            property: (io_registry_entry_t) -> Any? = {
-                                IORegistryEntryCreateCFProperty($0, "IOConsoleLocked" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+                            properties: (io_registry_entry_t) -> NSDictionary? = { entry in
+                                var snapshot: Unmanaged<CFMutableDictionary>?
+                                let result = IORegistryEntryCreateCFProperties(entry, &snapshot, kCFAllocatorDefault, 0)
+                                guard result == kIOReturnSuccess else { return nil }
+                                return snapshot?.takeRetainedValue() as NSDictionary?
                             }, release: (io_registry_entry_t) -> Void = { IOObjectRelease($0) }) -> Any? {
+        // Only a successful snapshot can establish that the lock key is absent.
         let entry = root()
-        guard entry != IO_OBJECT_NULL else { return nil }
+        guard entry != IO_OBJECT_NULL else { return NSNull() }
         defer { release(entry) }
-        return property(entry)
+        guard let snapshot = properties(entry) else { return NSNull() }
+        return snapshot["IOConsoleLocked"]
     }
 
     static func read(_ session: [String: Any]? = CGSessionCopyCurrentDictionary() as? [String: Any],
@@ -102,13 +109,16 @@ enum GUISession {
     }
 }
 
+// Dedicated CLI process only. Initialize before installing handlers. The signal
+// handler performs just a lock-free store; cleanup stays on the main thread.
+private let guiCancellation = Atomic<Int32>(0)
+
 @MainActor private final class GUIEvents {
     private let group: GUITaskGroup
     private let center: NotificationCenter
     private var observers: [NSObjectProtocol] = []
-    private var signals: [DispatchSourceSignal] = []
     private(set) var denied = false
-    private(set) var cancellation: Int32?
+    var cancellation: Int32 { guiCancellation.load(ordering: .relaxed) }
 
     init(group: GUITaskGroup, center: NotificationCenter) {
         self.center = center
@@ -122,21 +132,15 @@ enum GUISession {
             }
             observers.append(token)
         }
+        guiCancellation.store(0, ordering: .relaxed)
+        signal(SIGCHLD, SIG_DFL) // waitpid must own child status even if the caller ignored SIGCHLD.
         for sig in [SIGINT, SIGTERM, SIGHUP] {
-            signal(sig, SIG_IGN)
-            let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
-            source.setEventHandler { [weak self] in
-                self?.cancellation = sig
-                group.stop(signal: sig)
-            }
-            source.resume()
-            signals.append(source)
+            signal(sig) { guiCancellation.store($0, ordering: .relaxed) }
         }
     }
 
     deinit {
         for token in observers { center.removeObserver(token) }
-        for source in signals { source.cancel() }
     }
 }
 
@@ -188,12 +192,15 @@ extension KeepAwakeController {
             _ = RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
         })
         do {
-            return try task.run(timeout: timeout, cancelled: { events.cancellation != nil }, stop: { group.stop() }) {
+            return try task.run(timeout: timeout, cancelled: { events.cancellation != 0 }, stop: {
+                let sig = events.cancellation
+                group.stop(signal: sig == 0 ? SIGKILL : sig)
+            }) {
                 let remaining = deadline - ProcessInfo.processInfo.systemUptime
                 guard remaining > 0 else { throw GUITask.Failure.timeout }
                 try group.launch(Array(args.dropFirst()), timeout: remaining) {
                     guard unlocked() else { throw GUITask.Failure.authRequired }
-                    guard events.cancellation == nil else { throw GUITask.Failure.cancelled }
+                    guard events.cancellation == 0 else { throw GUITask.Failure.cancelled }
                     guard ProcessInfo.processInfo.systemUptime < deadline else { throw GUITask.Failure.timeout }
                 }
                 return {

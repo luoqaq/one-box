@@ -33,13 +33,20 @@ import CoreGraphics
     var events: [String] = []
     for value: Any? in [nil, true, false, "bad"] {
         events.removeAll()
-        _ = GUISession.consoleLock(root: { 42 }, property: { events.append("read \($0)"); return value },
+        _ = GUISession.consoleLock(root: { 42 }, properties: { events.append("read \($0)"); return value.map { ["IOConsoleLocked": $0] } ?? [:] },
                                    release: { events.append("release \($0)") })
         #expect(events == ["read 42", "release 42"])
     }
-    let missing = GUISession.consoleLock(root: { 0 }, property: { _ in Issue.record("null read"); return false },
+    let missing = GUISession.consoleLock(root: { 0 }, properties: { _ in Issue.record("null read"); return [:] },
                                          release: { _ in Issue.record("null release") })
-    #expect(missing == nil)
+    let session: [String: Any] = [kCGSessionOnConsoleKey: true, kCGSessionLoginDoneKey: true, "CGSSessionScreenIsLocked": false]
+    #expect(GUISession.read(session, io: missing) == .unknown)
+    events.removeAll()
+    let failed = GUISession.consoleLock(root: { 42 }, properties: { _ in nil }, release: { events.append("release \($0)") })
+    #expect(GUISession.read(session, io: failed) == .unknown)
+    #expect(events == ["release 42"])
+    let absent = GUISession.consoleLock(root: { 42 }, properties: { _ in [:] }, release: { _ in })
+    #expect(GUISession.read(session, io: absent) == .unlocked)
 }
 
 @Test func stoppedGroupCannotLaunchAfterAuthorization() throws {
@@ -140,6 +147,22 @@ import CoreGraphics
         try d.task.run(timeout: 10) { return { d.time > 0 ? 42 : nil } }
     }
     #expect(d.holds == 0)
+}
+
+@MainActor @Test func cancellationDuringCompletionProbeRespectsLockPriority() {
+    for locked in [false, true] {
+        var completed = false
+        var cancelled = false
+        let task = GUITask(unlocked: {
+            if completed { cancelled = true }
+            return !completed || !locked
+        }, asleep: { false }, hold: { {} }, wake: {}, now: { 0 }, pause: {})
+        #expect(throws: locked ? GUITask.Failure.authRequired : .cancelled) {
+            try task.run(timeout: 10, cancelled: { cancelled }) {
+                return { completed = true; return 42 }
+            }
+        }
+    }
 }
 
 @MainActor @Test func completedChildWinsOverLateDeadlineCheck() throws {

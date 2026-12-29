@@ -5,10 +5,32 @@ app="$(cd "$(dirname "$0")" && pwd)/build/OneBox.app"
 cli="$app/Contents/MacOS/OneBox"
 codesign --verify --strict "$app"
 dir=$(mktemp -d)
-trap 'rm -rf "$dir"' EXIT
+cleanup() {
+    # Only this script's background children. A stopped wrapper must not survive
+    # a failed assertion. Closing its pipe also activates the group guard.
+    local pid
+    for pid in $(jobs -p); do kill -KILL "$pid" 2>/dev/null || true; done
+    wait || true
+    rm -rf "$dir"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+wait_bounded() {
+    local pid=$1
+    local i
+    for i in {1..200}; do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            result=0; wait "$pid" || result=$?
+            return
+        fi
+        sleep 0.05
+    done
+    echo "wrapper $pid did not exit" >&2; exit 1
+}
 run() {
-    status=0
-    "$cli" --gui-task "$@" > "$dir/out" 2> "$dir/err" || status=$?
+    "$cli" --gui-task "$@" > "$dir/out" 2> "$dir/err" &
+    wait_bounded "$!"
+    status=$result
 }
 cat > "$dir/probe.swift" <<'SWIFT'
 import Foundation
@@ -21,13 +43,18 @@ func flag(_ value: Any?) -> String {
 }
 let session = CGSessionCopyCurrentDictionary() as? [String:Any]
 let root = IORegistryGetRootEntry(kIOMainPortDefault)
-let io = root == 0 ? nil : IORegistryEntryCreateCFProperty(root, "IOConsoleLocked" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+var properties: Unmanaged<CFMutableDictionary>?
+var io: Any? = NSNull()
+if root != 0, IORegistryEntryCreateCFProperties(root, &properties, kCFAllocatorDefault, 0) == kIOReturnSuccess,
+   let snapshot = properties?.takeRetainedValue() as NSDictionary? {
+    io = snapshot["IOConsoleLocked"]
+}
 if root != 0 { IOObjectRelease(root) }
 print(flag(session?[kCGSessionOnConsoleKey]), flag(session?[kCGSessionLoginDoneKey]), flag(session?["CGSSessionScreenIsLocked"]), flag(io))
 SWIFT
 swiftc "$dir/probe.swift" -o "$dir/probe"
 before=$("$dir/probe")
-run -- /bin/sh -c 'touch "$1"; exit 42' sh "$dir/sentinel"
+run --timeout 5 -- /bin/sh -c 'touch "$1"; exit 42' sh "$dir/sentinel"
 after=$("$dir/probe")
 echo "session=$before -> $after status=$status sentinel=$(test -f "$dir/sentinel" && echo present || echo absent)"
 if [[ $before != "$after" ]]; then echo 'Session changed during smoke test' >&2; exit 1; fi
@@ -53,20 +80,36 @@ import CoreGraphics
 let args = CommandLine.arguments
 let mode = args[1]
 let path = args[2]
-let command = mode == "exit" ? "sleep 10 & echo $! > \"$1\"; exit 42" : "echo $$ > \"$1\"; exec /bin/sleep 10"
+if mode == "chld" { signal(SIGCHLD, SIG_IGN) }
+let command = #"""
+group=$(/bin/ps -p $$ -o pgid=) || exit 1
+if [ "$2" = closed ]; then
+    echo "$$ 0 $group" > "$1"
+    exec /bin/sleep 10
+fi
+/bin/sleep 10 &
+echo "$$ $! $group" > "$1"
+case "$2" in exit|chld) exit 42 ;; esac
+wait
+"""#
 let center = NotificationCenter()
 if mode == "event" {
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
         center.post(name: .init("com.apple.screenIsLocked"), object: nil)
     }
 }
-let probe = ["relock", "recancel", "slow", "before", "unknown"].contains(mode)
-let argv = probe ? ["/usr/bin/touch", path] : ["/bin/sh", "-c", command, "test", path]
+let probe = ["relock", "recancel", "slow", "before", "unknown", "root", "read"].contains(mode)
+let argv = probe ? ["/usr/bin/touch", path] : ["/bin/sh", "-c", command, "test", path, mode]
 var checks = 0
 let status = MainActor.assumeIsolated {
     KeepAwakeController.shared.runGUITask(["--timeout", ["timeout", "hung", "slow"].contains(mode) ? "1" : "8", "--"] + argv, center: center) {
         checks += 1
         if CGDisplayIsAsleep(CGMainDisplayID()) != 0 { return .unknown }
+        if mode == "root" || mode == "read" {
+            let io = GUISession.consoleLock(root: { mode == "root" ? 0 : 42 }, properties: { _ in nil }, release: { _ in })
+            return GUISession.read([kCGSessionOnConsoleKey: true, kCGSessionLoginDoneKey: true,
+                                    "CGSSessionScreenIsLocked": false], io: io)
+        }
         if mode == "closed" && checks == 2 {
             for fd in [STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO] { close(fd) }
         }
@@ -74,7 +117,7 @@ let status = MainActor.assumeIsolated {
             if mode == "relock" { center.post(name: .init("com.apple.screenIsLocked"), object: nil) }
             if mode == "recancel" {
                 kill(getpid(), SIGTERM)
-                RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
+                usleep(30_000) // Do not drain the main queue during authorization.
             }
             if mode == "slow" { usleep(1_100_000) }
         }
@@ -86,36 +129,51 @@ let status = MainActor.assumeIsolated {
 }
 exit(status)
 SWIFT
-swiftc "$root"/Sources/DiskCleanup/*.swift "$dir/main.swift" -o "$dir/runner"
+swiftc -target "$(uname -m)-apple-macosx15.2" "$root"/Sources/DiskCleanup/*.swift "$dir/main.swift" -o "$dir/runner"
 cd "$dir"
 start() {
     ./runner "$1" "$1" & wrapper=$!
     for i in {1..100}; do test -s "$1" && return; sleep 0.02; done
     echo "no sentinel for $1" >&2; exit 1
 }
-assertion() { pmset -g assertions | grep -F "pid $1(" | grep -q 'OneBox GUI task'; }
-finished() {
-    result=0; wait "$1" || result=$?
-    echo "$2 exit=$result"
-    test "$result" = "$3"
+assertion() {
+    local snapshot
+    snapshot=$(pmset -g assertions) || { echo "pmset query failed" >&2; exit 1; }
+    [[ -n "$snapshot" ]] || { echo "empty pmset result" >&2; exit 1; }
+    printf '%s\n' "$snapshot" | grep -F "pid $1(" | grep 'OneBox GUI task' >/dev/null
+}
+released() {
+    local child grandchild group
+    read -r child grandchild group < "$2"
+    test "$child" -gt 1 && test "$group" -gt 1 || exit 1
+    if [[ "$2" != closed ]]; then test "$grandchild" -gt 1; fi
     for i in {1..100}; do
-        if ! kill -0 "$(<"$2")" 2>/dev/null && ! assertion "$1"; then return; fi
+        if ! kill -0 -- "-$group" 2>/dev/null && ! kill -0 "$child" 2>/dev/null &&
+           { [[ "$grandchild" = 0 ]] || ! kill -0 "$grandchild" 2>/dev/null; } && ! assertion "$1"; then
+            echo "$2 released pid=$1 group=$group child=$child grandchild=$grandchild"
+            return
+        fi
         sleep 0.02
     done
-    echo "leaked child or assertion: $2" >&2; exit 1
+    echo "leaked group, descendant or assertion: $2" >&2; exit 1
 }
-for denied in before unknown relock recancel slow; do
+finished() {
+    wait_bounded "$1"
+    echo "$2 exit=$result"
+    test "$result" = "$3"
+    released "$1" "$2"
+}
+for denied in before unknown root read relock recancel slow; do
     expected=77
     case "$denied" in recancel) expected=130 ;; slow) expected=124 ;; esac
     ./runner "$denied" "$denied" & wrapper=$!
-    result=0; wait "$wrapper" || result=$?
+    wait_bounded "$wrapper"
     echo "$denied exit=$result sentinel=$(test -e "$denied" && echo present || echo absent)"
     test "$result" = "$expected" && test ! -e "$denied" || exit 1
     if assertion "$wrapper"; then exit 1; fi
 done
 start closed
-child=$(<closed)
-leader=$(ps -p "$child" -o pgid= | tr -d ' ')
+read -r child _ leader < closed
 test "$leader" -gt 1
 # The final command is sleep, which uses no pipes. Check before killing the
 # wrapper so the guard's timeout cannot mask a leaked write descriptor.
@@ -127,6 +185,7 @@ fi
 start during; finished "$wrapper" during 77
 start event; finished "$wrapper" event 77
 start exit; finished "$wrapper" exit 42
+start chld; finished "$wrapper" chld 42
 start cancel; first=$wrapper
 start timeout; second=$wrapper
 assertion "$first"; assertion "$second"
@@ -134,14 +193,14 @@ kill -TERM "$first"; finished "$first" cancel 130
 assertion "$second"; finished "$second" timeout 124
 start death; kill -KILL "$wrapper"; finished "$wrapper" death 137
 start guardDeath
-group=$(ps -p "$(<guardDeath)" -o pgid= | tr -d ' ')
+read -r child _ group < guardDeath
 test "$group" -gt 1 && test "$(ps -p "$group" -o ppid= | tr -d ' ')" = "$wrapper" || exit 1
 kill -KILL "$group"; finished "$wrapper" guardDeath 125
 start hung
 assertion "$wrapper"
 kill -STOP "$wrapper"
 sleep 3
-held=0; assertion "$wrapper" && held=1
+released "$wrapper" hung
+[[ $(ps -p "$wrapper" -o state=) == *T* ]] || { echo 'wrapper not stopped' >&2; exit 1; }
 kill -CONT "$wrapper"
 finished "$wrapper" hung 125
-test "$held" = 0
