@@ -40,6 +40,14 @@ final class HotKeyCenter {
         }
     }
 
+    /// Atomically replace all registrations so disabled or conflicting IDs cannot linger in the matcher.
+    func replace(_ items: [String: HotKeySpec]) {
+        registrations = items
+        refreshMatcher()
+        resyncModifierState()
+        if registrations.isEmpty { stopMonitors() }
+    }
+
     func unregisterAll() {
         registrations.removeAll()
         refreshMatcher()

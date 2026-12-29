@@ -350,7 +350,9 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
             if event.keyCode == 53 { exitOCR(); return nil }
             if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "c" {
                 if let text = ocrOverlays.first(where: { $0.hasActiveTextSelection })?.selectedText, !text.isEmpty {
-                    Self.copyOCRText(text, to: .general)
+                    if !Self.copyOCRText(text, to: .general) {
+                        toolDock?.showTransientStatus("复制失败，请重试")
+                    }
                 }
                 return nil
             }
@@ -866,10 +868,11 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
 
     @discardableResult
     static func copyOCRText(_ text: String, to pasteboard: NSPasteboard) -> Bool {
-        pasteboard.clearContents()
-        guard pasteboard.setString(text, forType: .string) else { return false }
-        pasteboard.setString("1", forType: NSPasteboard.PasteboardType(OneBoxPasteboardMarker.type))
-        return true
+        PasteboardTextWriter.write(text, to: pasteboard)
+    }
+
+    static func copyOCRText(_ text: String, clear: () -> Void, set: (String, NSPasteboard.PasteboardType) -> Bool) -> Bool {
+        PasteboardTextWriter.write(text, clear: clear, set: set)
     }
 
     private func exitOCR() {
@@ -943,7 +946,11 @@ final class SelectionOverlayController: NSObject, NSTextFieldDelegate {
 
     @objc func copyAllOCRTapped(_ sender: OCRCopyButton) {
         guard ocrActive else { return }
-        sender.copyAll(ocrText) { Self.copyOCRText($0, to: .general) }
+        sender.copyAll(ocrText) { text in
+            let ok = Self.copyOCRText(text, to: .general)
+            if !ok { self.toolDock?.showTransientStatus("复制失败，请重试") }
+            return ok
+        }
     }
 
     // MARK: - 鼠标：选区与标注并行路由

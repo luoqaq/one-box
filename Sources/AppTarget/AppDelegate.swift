@@ -6,6 +6,7 @@ import OneBoxUI
 import ClipboardHistory
 import ScreenCapture
 import DiskCleanup
+import HotKeys
 
 // MARK: - 应用委托：菜单栏外壳 + 依赖组装 + 热键注册
 
@@ -74,11 +75,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         applyThemeMode(model.settings.themeMode)
 
         // 偏好 / 工具启用变化时重注册热键。
-        model.settings.$hotkeyLauncher.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in self?.syncHotkeys() }.store(in: &cancellables)
-        model.settings.$hotkeyClipboard.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in self?.syncHotkeys() }.store(in: &cancellables)
-        model.settings.$hotkeyCapture.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in self?.syncHotkeys() }.store(in: &cancellables)
-        model.settings.$hotkeyColorPicker.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in self?.syncHotkeys() }.store(in: &cancellables)
-        model.settings.$hotkeyCaptions.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in self?.syncHotkeys() }.store(in: &cancellables)
+        Publishers.MergeMany([
+            model.settings.$hotkeyLauncher.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            model.settings.$hotkeyClipboard.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            model.settings.$hotkeyCapture.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            model.settings.$hotkeyColorPicker.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            model.settings.$hotkeyCaptions.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+        ]).receive(on: RunLoop.main).sink { [weak self] in self?.syncHotkeys() }.store(in: &cancellables)
         model.registry.$states.dropFirst().receive(on: RunLoop.main).sink { [weak self] states in
             guard let self else { return }
             self.syncHotkeys()
@@ -236,7 +239,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             statusItem.length = NSStatusItem.variableLength
             button.image = Self.menuBarIcon()
             button.attributedTitle = NSAttributedString(string: " CC")
-            button.toolTip = "实时字幕使用中，右键可停止"
+            button.toolTip = CaptionMenuBarPresentation.toolTip(recordingTitle: recordingTitle, captionsActive: true, captionsAction: router.captions.activeAction)
         } else {
             statusItem.length = NSStatusItem.squareLength
             button.image = Self.menuBarIcon()
@@ -334,33 +337,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func syncHotkeys() {
         let s = model.settings
-        hotKeys.register(id: "launcher", spec: s.hotkeyLauncher)
-
-        // 工具专属热键只在启用时注册，停用即注销。
-        if model.registry.isEnabled("clipboard") {
-            hotKeys.register(id: "clipboard", spec: s.hotkeyClipboard)
-        } else {
-            hotKeys.unregister(id: "clipboard")
-        }
-
-        if model.registry.isEnabled("screenshots") {
-            hotKeys.register(id: "capture", spec: s.hotkeyCapture)
-        } else {
-            hotKeys.unregister(id: "capture")
-        }
-
-        if model.registry.isEnabled("color-picker") {
-            hotKeys.register(id: "colorPicker", spec: s.hotkeyColorPicker)
-        } else {
-            hotKeys.unregister(id: "colorPicker")
-        }
-
-        // A previously customized shortcut takes precedence over the newly introduced default.
-        if model.registry.isEnabled("captions"), s.conflict(s.hotkeyCaptions, for: "captions") == nil {
-            hotKeys.register(id: "captions", spec: s.hotkeyCaptions)
-        } else {
-            hotKeys.unregister(id: "captions")
-        }
+        var enabled: Set<String> = ["launcher"]
+        if model.registry.isEnabled("clipboard") { enabled.insert("clipboard") }
+        if model.registry.isEnabled("screenshots") { enabled.insert("capture") }
+        if model.registry.isEnabled("color-picker") { enabled.insert("colorPicker") }
+        if model.registry.isEnabled("captions") { enabled.insert("captions") }
+        let specs = [
+            "launcher": s.hotkeyLauncher, "clipboard": s.hotkeyClipboard, "capture": s.hotkeyCapture,
+            "colorPicker": s.hotkeyColorPicker, "captions": s.hotkeyCaptions,
+        ]
+        // Disabled tools never occupy hotkeys; among enabled tools priority keeps deterministic conflict resolution.
+        hotKeys.replace(HotKeyConflictResolver.registrations(specs: specs, enabledIDs: enabled))
         _ = hotKeys.refreshAccessibility()
     }
 
@@ -378,7 +365,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 router.startSelectionCapture()
             }
         case "captions":
-            router.open(.captions)
+            if model.registry.isEnabled("captions") { router.open(.captions) }
         case "colorPicker":
             if model.registry.isEnabled("color-picker") {
                 router.startColorPick()

@@ -56,7 +56,7 @@ let package = Package(
         .testTarget(name: "SelectionAssistantTests", dependencies: ["SelectionAssistant"]),
         .testTarget(name: "LiveCaptionsTests", dependencies: ["LiveCaptions"]),
         .testTarget(name: "ToolRegistryTests", dependencies: ["ToolRegistry"]),
-        .testTarget(name: "HotKeysTests", dependencies: ["HotKeys"]),
+        .testTarget(name: "HotKeysTests", dependencies: ["HotKeys", "ToolRegistry"]),
         .testTarget(name: "DiskCleanupTests", dependencies: ["DiskCleanup"]),
         .testTarget(name: "ClipboardStoreTests", dependencies: ["ClipboardStore"]),
         .testTarget(name: "CaptureStoreTests", dependencies: ["CaptureStore"]),

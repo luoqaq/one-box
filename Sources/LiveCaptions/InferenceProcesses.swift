@@ -1,7 +1,7 @@
 import Foundation
 
 // Independent lifetimes for the audio helper and the shared offline translation server.
-final class InferenceProcesses {
+final class InferenceProcesses: @unchecked Sendable {
     let directory: URL
     private let lock = NSLock()
     private var children: [Process] = []

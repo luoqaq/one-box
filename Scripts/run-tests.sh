@@ -44,7 +44,7 @@ let package = Package(
         .target(name: "Annotation"),
         .target(name: "ScreenCapture", dependencies: ["Annotation", "ClipboardHistory"]),
         .target(name: "ColorPicker"),
-        .testTarget(name: "HotKeysTests", dependencies: ["HotKeys"]),
+        .testTarget(name: "HotKeysTests", dependencies: ["HotKeys", "ToolRegistry"]),
         .testTarget(name: "DiskCleanupTests", dependencies: ["DiskCleanup"]),
         .testTarget(name: "ToolRegistryTests", dependencies: ["ToolRegistry"]),
         .testTarget(name: "ClipboardStoreTests", dependencies: ["ClipboardStore"]),

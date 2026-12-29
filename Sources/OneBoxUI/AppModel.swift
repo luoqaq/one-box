@@ -39,7 +39,16 @@ public final class AppModel: ObservableObject {
         self.captureService = ScreenCaptureService()
         self.recordingService = ScreenRecordingService()
         self.colorPickService = ColorPickService()
+        settings.hotkeyEnabled = { [weak registry] id in
+            guard let toolID = AppSettings.hotkeyToolIDs[id] else { return true }
+            return registry?.isEnabled(toolID) ?? false
+        }
         settings.objectWillChange
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
+        registry.objectWillChange
             .sink { [weak self] _ in
                 self?.objectWillChange.send()
             }

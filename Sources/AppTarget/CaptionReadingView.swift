@@ -50,6 +50,26 @@ private final class ReadingLine: NSView {
         field.setFrameOrigin(NSPoint(x: 0, y: target + (from - target) * (1 - p) * (1 - p)))
         return from != target && p < 1
     }
+
+    /// Actual laid-out text line boxes in AppKit screen coordinates (never wider than measured glyph runs).
+    func textLineScreenRects() -> [CGRect] {
+        guard let window, bounds.width > 0, field.attributedStringValue.length > 0 else { return [] }
+        let storage = NSTextStorage(attributedString: field.attributedStringValue)
+        let layout = NSLayoutManager()
+        let container = NSTextContainer(size: NSSize(width: max(1, field.frame.width), height: .greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        storage.addLayoutManager(layout)
+        layout.addTextContainer(container)
+        layout.ensureLayout(for: container)
+        let localTop = NSPoint(x: 0, y: field.isFlipped ? field.bounds.minY : field.bounds.maxY)
+        let topInScreen = window.convertToScreen(NSRect(origin: field.convert(localTop, to: nil), size: .zero)).origin
+        var rects = [CGRect]()
+        layout.enumerateLineFragments(forGlyphRange: NSRange(location: 0, length: layout.numberOfGlyphs)) { _, usedRect, _, _, _ in
+            guard usedRect.width > 0, usedRect.height > 0 else { return }
+            rects.append(CGRect(x: topInScreen.x + usedRect.minX, y: topInScreen.y - usedRect.maxY, width: usedRect.width, height: usedRect.height))
+        }
+        return rects
+    }
 }
 
 @MainActor
@@ -98,7 +118,8 @@ final class CaptionReadingView: NSView {
     private let english = ReadingLine(), chinese = ReadingLine()
     private var motion = CaptionMotion()
     private var timer: Timer?
-    private var highlights: [Int: CaptionHighlight] = [:]
+    private var tracker = CaptionReadingTracker()
+    private var lastVisibilityCheck: TimeInterval = 0
     private var groups: [CaptionSegment] = []
     private var style = CaptionAppearance()
     private var originals = true, reduced = false, paused = false
@@ -106,7 +127,7 @@ final class CaptionReadingView: NSView {
     private var review = CaptionHistoryReview()
     private var waiting = false
     private var exitReview: DispatchWorkItem?
-    var readable: (NSRect) -> Bool = { _ in true }
+    var occluders: () -> [CGRect] = { [] }
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
     override init(frame: NSRect) {
@@ -136,7 +157,7 @@ final class CaptionReadingView: NSView {
     }
 
     private func unread(_ group: CaptionSegment, at time: TimeInterval) -> Bool {
-        (highlights[group.id] ?? CaptionHighlight()).needsReading(group.translation, at: time)
+        !tracker.hasRead(group, at: time)
     }
     func hasRead(_ group: CaptionSegment) -> Bool { !unread(group, at: now) }
     var canClear: Bool { groups.allSatisfy(hasRead) }
@@ -149,7 +170,7 @@ final class CaptionReadingView: NSView {
             && originals == session.originals && self.style.englishSize == style.englishSize && self.style.chineseSize == style.chineseSize
         if newFocus { exitReview?.cancel(); review.resume() }
         groups = session.groups
-        highlights = highlights.filter { key, _ in groups.contains { $0.id == key } }
+        tracker.retain(groups)
         self.style = style
         originals = session.originals
         reduced = reduceMotion
@@ -248,16 +269,24 @@ final class CaptionReadingView: NSView {
                       enHeight: bilingual ? 21 + (side ? 0 : extraEN) : 0, now: time)
             top = past.restingY - 4
         }
-        var visible = Set<Int>()
-        func observe(_ group: CaptionSegment, line: NSView) {
-            let rect = convert(line.bounds, from: line)
-            guard !paused, !isHiddenOrHasHiddenAncestor, rect.height > 0, bounds.contains(rect), readable(rect) else { return }
-            visible.insert(group.id)
-            highlights[group.id, default: CaptionHighlight()].show(group.translation, at: time)
+        var observed = Set<Int>()
+        func observe(_ group: CaptionSegment, line: ReadingLine) {
+            observed.insert(group.id)
+            guard let window, !isHiddenOrHasHiddenAncestor, !line.isHiddenOrHasHiddenAncestor else {
+                tracker.hide(groupID: group.id, at: time)
+                return
+            }
+            let viewScreen = window.convertToScreen(convert(bounds, to: nil))
+            let lineClipScreen = window.convertToScreen(line.convert(line.bounds, to: nil))
+            let contentScreen = window.contentView.map { window.convertToScreen($0.convert($0.bounds, to: nil)) } ?? viewScreen
+            let windowVisible = window.isVisible && window.occlusionState.contains(.visible)
+            tracker.update(groupID: group.id, translation: group.translation, lineRects: line.textLineScreenRects(),
+                           viewports: [viewScreen, lineClipScreen, contentScreen], occluders: occluders(),
+                           paused: paused, windowVisible: windowVisible, at: time)
         }
         observe(current, line: chinese)
         for (past, group) in zip(history, selected) { observe(group, line: past.chinese) }
-        for id in Array(highlights.keys) where !visible.contains(id) { highlights[id]?.hide(at: time) }
+        for group in groups where !observed.contains(group.id) { tracker.hide(groupID: group.id, at: time) }
     }
 
     func reset() {
@@ -269,7 +298,7 @@ final class CaptionReadingView: NSView {
         timer = nil
         motion = CaptionMotion()
         groups = []
-        highlights = [:]
+        tracker.reset()
         history.forEach { $0.removeFromSuperview() }
         history = []
         for line in [english, chinese] {
@@ -280,6 +309,11 @@ final class CaptionReadingView: NSView {
     @objc private func tick() {
         let time = now
         let p = motion.progress(at: time)
+        // External windows can cover/uncover lines without changing our occlusionState; re-check visible lines periodically.
+        if !paused, time - lastVisibilityCheck >= 0.2, groups.contains(where: { unread($0, at: time) }) {
+            lastVisibilityCheck = time
+            arrange(at: time)
+        }
         if waiting && !paused && history.contains(where: { past in
             groups.contains { $0.id == past.groupID && !unread($0, at: time) }
         }) {
@@ -287,19 +321,26 @@ final class CaptionReadingView: NSView {
         }
         var moving = p < 1
         for past in history {
-            let alpha = highlights[past.groupID]?.alpha(at: time, reduceMotion: reduced) ?? 0.38
+            let alpha = tracker.alpha(for: past.groupID, at: time, reduceMotion: reduced)
             past.alphaValue = max(alpha, 1 - 0.62 * p)
             past.setFrameOrigin(NSPoint(x: past.frame.minX, y: past.restingY + (1 - p) * past.shift))
             if alpha > 0.38 { moving = true }
         }
         let movingEN = english.step(time), movingZH = chinese.step(time)
-        if paused || (!moving && !movingEN && !movingZH) {
+        let hasUnread = groups.contains { unread($0, at: time) }
+        let settled = !moving && !movingEN && !movingZH
+        if paused || (settled && !hasUnread) {
             timer?.invalidate()
             timer = nil
-        } else if timer == nil {
-            let clock = Timer(timeInterval: 1.0 / 60, target: self, selector: #selector(tick), userInfo: nil, repeats: true)
-            RunLoop.main.add(clock, forMode: .common)
-            timer = clock
+        } else {
+            // After text settles, poll visibility/occlusion at 4Hz instead of spinning at 60fps while occluded.
+            let interval = settled ? 0.25 : 1.0 / 60.0
+            if timer == nil || abs(timer!.timeInterval - interval) > 0.0001 {
+                timer?.invalidate()
+                let clock = Timer(timeInterval: interval, target: self, selector: #selector(tick), userInfo: nil, repeats: true)
+                RunLoop.main.add(clock, forMode: .common)
+                timer = clock
+            }
         }
     }
 }

@@ -356,8 +356,9 @@ public struct SettingsWindowView: View {
                 SettingsRow(title: "屏幕取色", desc: "仅在启用取色工具时注册") {
                     hotkeyButton(for: "colorPicker", spec: model.settings.hotkeyColorPicker)
                 }
-                SettingsRow(title: "实时字幕", desc: model.settings.conflict(model.settings.hotkeyCaptions, for: "captions")
-                    .map { "与「\($0)」冲突，请重新录制" } ?? "仅呼出字幕窗，点播放才听取系统声音") {
+                SettingsRow(title: "实时字幕", desc: model.registry.isEnabled("captions")
+                    ? (model.settings.conflict(model.settings.hotkeyCaptions, for: "captions").map { "与「\($0)」冲突，请重新录制" } ?? "仅呼出字幕窗，点播放才听取系统声音")
+                    : "仅在启用实时字幕时注册监听") {
                     hotkeyButton(for: "captions", spec: model.settings.hotkeyCaptions)
                 }
             }

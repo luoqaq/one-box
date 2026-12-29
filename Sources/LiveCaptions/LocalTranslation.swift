@@ -1,14 +1,17 @@
 import Foundation
 
 // Only the MT process is shared. The two slots let captions proceed during a long selection.
-final class HyMTServer {
-    private let processes = InferenceProcesses()
+final class HyMTServer: @unchecked Sendable {
+    private let processes: InferenceProcesses
     private let startup = NSLock()
     private var server: Process?
     private var loading: Process?
     let model: URL
 
-    init(_ paths: ModelPaths) { model = paths.translation }
+    init(_ paths: ModelPaths, temporary: URL? = nil) {
+        model = paths.translation
+        processes = InferenceProcesses(temporary: temporary ?? FileManager.default.temporaryDirectory)
+    }
     var running: Bool { startup.withLock { server?.isRunning == true } }
     func stop() { processes.stop() }
 
@@ -48,9 +51,12 @@ final class HyMTServer {
         throw CaptionError.models
     }
 
+    static func prompt(text: String, target: String) -> String {
+        "将以下文本翻译为\(target)，注意只需要输出翻译后的结果，不要额外解释：\n\n" + text
+    }
+
     func translate(_ text: String, target: String, selection: Bool, owner: InferenceProcesses? = nil) throws -> String {
-        let prompt = "将以下文本翻译为\(target)，注意只需要输出翻译后的结果，不要额外解释：\n\n" + text
-        let payload: [String: Any] = ["messages": [["role": "user", "content": prompt]], "temperature": 0,
+        let payload: [String: Any] = ["messages": [["role": "user", "content": Self.prompt(text: text, target: target)]], "temperature": 0,
                                       "seed": 42, "max_tokens": selection ? 1024 : 128, "stream": false, "cache_prompt": false,
                                       "chat_template_kwargs": ["enable_thinking": false]]
         let json = try processes.request("v1/chat/completions", body: JSONSerialization.data(withJSONObject: payload),
@@ -60,23 +66,25 @@ final class HyMTServer {
               !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw CaptionError.translation }
         return raw.trimmingCharacters(in: .whitespacesAndNewlines)
     }
-
 }
 
 /// Captions hold a strong reference until stopped; selections keep the same server warm briefly.
-final class TranslationPool {
+final class TranslationPool: @unchecked Sendable {
     static let shared = TranslationPool()
     private let lock = NSLock()
     private weak var current: HyMTServer?
     private var warm: HyMTServer?
     private var generation = 0
     private var closed = false
+    private let temporary: URL?
+
+    init(temporary: URL? = nil) { self.temporary = temporary }
 
     func acquire(_ paths: ModelPaths, owner: InferenceProcesses? = nil) throws -> HyMTServer {
         let instance = try lock.withLock { () throws -> HyMTServer in
             guard !closed else { throw CaptionError.models }
             if let current, current.model == paths.translation { return current }
-            let fresh = HyMTServer(paths)
+            let fresh = HyMTServer(paths, temporary: temporary)
             current = fresh
             return fresh
         }
@@ -118,6 +126,33 @@ final class TranslationPool {
     }
 }
 
+/// Runs a blocking inference operation on a per-caller owner so Swift task cancellation stops its curl/load wait immediately.
+func runOwnedInference<T: Sendable>(_ work: @escaping @Sendable (InferenceProcesses) throws -> T) async throws -> T {
+    try Task.checkCancellation()
+    let owner = InferenceProcesses()
+    let value: T = try await withTaskCancellationHandler {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let result = Result { try work(owner) }
+                let cancelled = owner.stopped
+                owner.stop()
+                switch result {
+                case .success(let output):
+                    if cancelled { continuation.resume(throwing: CancellationError()) }
+                    else { continuation.resume(returning: output) }
+                case .failure(let error):
+                    if cancelled { continuation.resume(throwing: CancellationError()) }
+                    else { continuation.resume(throwing: error) }
+                }
+            }
+        }
+    } onCancel: {
+        owner.stop()
+    }
+    try Task.checkCancellation()
+    return value
+}
+
 /// Serialize selection requests off the main actor, leaving the second slot for audio captions.
 public actor LocalTranslation {
     public static let shared = LocalTranslation()
@@ -125,13 +160,20 @@ public actor LocalTranslation {
     public static func releaseIdleModel() { TranslationPool.shared.releaseWarm() }
     public static func shutdown() { TranslationPool.shared.shutdown() }
 
-    public func translate(_ text: String) throws -> String {
+    public func translate(_ text: String) async throws -> String {
+        try await translate(text, paths: ModelPaths(), pool: .shared)
+    }
+
+    func translate(_ text: String, paths: ModelPaths, pool: TranslationPool) async throws -> String {
         try Task.checkCancellation()
-        let server = try TranslationPool.shared.acquire(ModelPaths())
-        try Task.checkCancellation()
-        let result = try server.translate(text, target: "简体中文", selection: true)
-        try Task.checkCancellation()
-        TranslationPool.shared.keepWarm(server)
+        let result: String = try await runOwnedInference { owner in
+            let server = try pool.acquire(paths, owner: owner)
+            guard !owner.stopped else { throw CancellationError() }
+            let output = try server.translate(text, target: "简体中文", selection: true, owner: owner)
+            guard !owner.stopped else { throw CancellationError() }
+            pool.keepWarm(server)
+            return output
+        }
         guard Self.isTranslation(result, of: text) else { throw CaptionError.translation }
         return result
     }

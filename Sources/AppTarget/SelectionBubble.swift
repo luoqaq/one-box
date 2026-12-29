@@ -129,6 +129,7 @@ struct SelectionBubble: View {
     let dismiss: () -> Void
     let hover: (Bool) -> Void
     let resize: (CGSize) -> Void
+    let copy: (String) -> Bool
     @Environment(\.colorScheme) private var scheme
     @State private var mode = Mode.bar
     @State private var message = ""
@@ -177,6 +178,7 @@ struct SelectionBubble: View {
 
     private func translate() {
         hover(true)
+        copied = false
         mode = .translating
     }
 
@@ -271,14 +273,9 @@ struct SelectionBubble: View {
                         Button("打开划词助手") { dismiss(); openSettings() }
                     } else if mode == .failed { Button("重试", action: translate) }
                     else {
-                        Button {
-                            let pb = NSPasteboard.general
-                            pb.clearContents()
-                            let entry = NSPasteboardItem()
-                            entry.setString("1", forType: .init(OneBoxPasteboardMarker.type))
-                            entry.setString(message, forType: .string)
-                            copied = pb.writeObjects([entry])
-                        } label: { Label(copied ? "已复制" : "复制译文", systemImage: copied ? "checkmark" : "doc.on.doc") }
+                        Button { copied = copy(message) } label: {
+                            Label(copied ? "已复制" : "复制译文", systemImage: copied ? "checkmark" : "doc.on.doc")
+                        }
                     }
                 }
             }

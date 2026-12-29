@@ -22,6 +22,28 @@ struct OCRCopyButtonTests {
         #expect(button.attributedTitle.string == "复制全部文字")
     }
 
+    @Test func ocrMarkerFailureReturnsFalseAndNeverShowsSuccess() {
+        let marker = NSPasteboard.PasteboardType(OneBoxPasteboardMarker.type)
+        var clearCount = 0, stored: [NSPasteboard.PasteboardType: String] = [:]
+        let button = OCRCopyButton(frame: .zero)
+        button.copyAll("OCR 结果") { text in
+            SelectionOverlayController.copyOCRText(text, clear: {
+                clearCount += 1
+                stored.removeAll()
+            }, set: { value, type in
+                if type == marker { return false }
+                stored[type] = value
+                return true
+            })
+        }
+        #expect(clearCount == 2)
+        #expect(stored.isEmpty)
+        #expect(button.attributedTitle.string == "复制全部文字")
+
+        let ok = SelectionOverlayController.copyOCRText("ok", clear: {}, set: { _, type in type != marker })
+        #expect(!ok)
+    }
+
     @Test func failedOrBlankCopyClearsPreviousSuccess() {
         let button = OCRCopyButton(frame: .zero)
         for text in ["", " \n ", "write fails"] {

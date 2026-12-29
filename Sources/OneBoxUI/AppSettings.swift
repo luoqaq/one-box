@@ -108,10 +108,28 @@ public final class AppSettings: ObservableObject {
         }
     }
 
+    /// Wired by AppModel so disabled tools never occupy a shortcut.
+    public var hotkeyEnabled: (String) -> Bool = { _ in true }
+
+    public static let hotkeyToolIDs = HotKeyConflictResolver.toolIDs
+
+    private static let hotkeyTitles = [
+        "launcher": "工具箱", "clipboard": "剪贴板历史", "capture": "截图与标注",
+        "colorPicker": "屏幕取色器", "captions": "实时字幕",
+    ]
+
+    public var enabledHotkeyIDs: Set<String> {
+        Set(HotKeyConflictResolver.priority.filter { hotkeyEnabled($0) })
+    }
+
+    private var allHotkeySpecs: [String: HotKeySpec] {
+        ["launcher": hotkeyLauncher, "clipboard": hotkeyClipboard, "capture": hotkeyCapture,
+         "colorPicker": hotkeyColorPicker, "captions": hotkeyCaptions]
+    }
+
     public func conflict(_ spec: HotKeySpec, for id: String) -> String? {
-        let items = [("launcher", "工具箱"), ("clipboard", "剪贴板历史"), ("capture", "截图与标注"),
-                     ("colorPicker", "屏幕取色器"), ("captions", "实时字幕")]
-        return items.first { $0.0 != id && hotkey(for: $0.0).overlaps(spec) }?.1
+        guard let other = HotKeyConflictResolver.conflictingID(spec: spec, for: id, specs: allHotkeySpecs, enabledIDs: enabledHotkeyIDs) else { return nil }
+        return Self.hotkeyTitles[other]
     }
 
     public func setHotkey(_ spec: HotKeySpec, for id: String) -> String? {

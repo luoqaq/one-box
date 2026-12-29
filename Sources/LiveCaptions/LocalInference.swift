@@ -76,9 +76,13 @@ final class LocalInference {
         }
     }
 
+    static func translationTarget(for language: CaptionLanguage) -> String {
+        language == .english ? "简体中文" : "英语"
+    }
+
     func translate(_ text: String, owner: InferenceProcesses) throws -> String {
         guard let server = lock.withLock({ translator }) else { throw CaptionError.models }
-        return try server.translate(text, target: language == .english ? "中文" : "英语", selection: false, owner: owner)
+        return try server.translate(text, target: Self.translationTarget(for: language), selection: false, owner: owner)
     }
 
     func stop() {

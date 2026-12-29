@@ -101,7 +101,7 @@ final class CaptionPanelController: NSObject {
     private let settings = CaptionButton()
     private let body = NSTextField(wrappingLabelWithString: "")
     private var explained = false, confirming = false, pinned = true
-    private var lastActive = false
+    private var menuBarRefresh = CaptionActivityRefresh()
     var onActivity: (Bool) -> Void = { _ in }
     var onClose: () -> Void = {}
     var active: Bool { session.active }
@@ -116,10 +116,11 @@ final class CaptionPanelController: NSObject {
     private func observe(_ panel: CaptionPanel) {
         session.hasRead = { [weak self] group in self?.reading.hasRead(group) ?? false }
         session.canClear = { [weak self] in self?.reading.canClear ?? true }
-        reading.readable = { [weak self, weak panel] rect in
-            guard let self, let panel, panel.occlusionState.contains(.visible) else { return false }
-            let screenRect = panel.convertToScreen(self.reading.convert(rect, to: nil))
-            return self.editor?.frame.intersects(screenRect) != true
+        reading.occluders = { [weak self, weak panel] in
+            guard let self, let panel else { return [] }
+            var rects = Self.coveringWindowRects(above: panel)
+            if let editor = self.editor, editor.isVisible { rects.append(editor.frame) }
+            return rects
         }
         NotificationCenter.default.addObserver(self, selector: #selector(render), name: NSWindow.didChangeOcclusionStateNotification, object: panel)
         self.session.changed = { [weak self] in self?.render() }
@@ -148,6 +149,20 @@ final class CaptionPanelController: NSObject {
         panel?.orderFrontRegardless()
     }
     var activeAction: String { session.phase == .running ? "暂停实时字幕" : "取消启动实时字幕" }
+
+    /// Read-only window bounds from CGWindowList; never captures pixels, reads titles or requests permission.
+    static func coveringWindowRects(above panel: NSWindow) -> [CGRect] {
+        let primaryHeight = NSScreen.screens.first(where: { $0.frame.origin == .zero })?.frame.height ?? NSScreen.main?.frame.height ?? 0
+        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenAboveWindow], CGWindowID(panel.windowNumber)) as? [[String: Any]] else {
+            return [panel.frame] // Fail closed if the read-only window list is unavailable.
+        }
+        return info.compactMap { entry -> CGRect? in
+            if let alpha = entry[kCGWindowAlpha as String] as? NSNumber, alpha.doubleValue < 0.1 { return nil }
+            guard let value = entry[kCGWindowBounds as String], CFGetTypeID(value as CFTypeRef) == CFDictionaryGetTypeID(),
+                  let rect = CGRect(dictionaryRepresentation: value as! CFDictionary), rect.width > 0, rect.height > 0 else { return nil }
+            return CaptionVisibility.appKitRect(fromQuartz: rect, primaryHeight: primaryHeight)
+        }
+    }
     func pauseOrCancel() {
         if session.phase == .running { session.pause() }
         else if active { session.stop() }
@@ -163,7 +178,7 @@ final class CaptionPanelController: NSObject {
         session.changed = {}
         session.canClear = { true }
         session.hasRead = nil
-        reading.readable = { _ in true }
+        reading.occluders = { [] }
         reading.reset()
         remember(panel)
         panel.close()
@@ -276,7 +291,7 @@ final class CaptionPanelController: NSObject {
     }
 
     @objc private func render() {
-        if lastActive != active { lastActive = active; onActivity(active) }
+        if menuBarRefresh.shouldNotify(active: active, action: activeAction) { onActivity(active) }
         guard let panel, let visible = (panel.screen ?? NSScreen.main)?.visibleFrame else { return }
         let width = panel.frame.width, height = panel.frame.height
         panel.contentView?.layer?.backgroundColor = style.backgroundColor.cgColor

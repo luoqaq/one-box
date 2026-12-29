@@ -1,4 +1,5 @@
 import AppKit
+import ClipboardHistory
 import LiveCaptions
 import SwiftUI
 import SelectionAssistant
@@ -16,7 +17,7 @@ final class SelectionController {
     private var expiry: Task<Void, Never>?
     private var panel: NSPanel?
     private let queue = DispatchQueue(label: "onebox.selection.ax", qos: .userInitiated)
-    private var generation = 0
+    private let readGate = SelectionReadGate()
 
     func setEnabled(_ enabled: Bool) {
         guard enabled != self.enabled else { return }
@@ -57,19 +58,37 @@ final class SelectionController {
             if let pid = sourcePID, let point = event.cgEvent?.location { gesture = (pid, point) }
         case .leftMouseUp:
             defer { gesture = nil }
-            guard let (pid, start) = gesture, pid == sourcePID, let end = event.cgEvent?.location,
+            guard enabled, let (pid, start) = gesture, pid == sourcePID, let end = event.cgEvent?.location,
                   event.clickCount >= 2 || hypot(end.x - start.x, end.y - start.y) > 3 else { return }
             let anchor = NSEvent.mouseLocation
-            let ticket = generation
+            let ticket = readGate.ticket
+            let gate = readGate, readQueue = queue
+            let sourceBundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
             pending = Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(150))
-                guard !Task.isCancelled, let self, self.sourcePID == pid else { return }
-                let text: String? = await withCheckedContinuation { continuation in
-                    self.queue.async { continuation.resume(returning: AccessibleSelection.read(pid: pid, start: start, end: end)) }
+                guard !Task.isCancelled, let self, gate.isCurrent(ticket), self.sourcePID == pid else { return }
+                let outcome: AccessibleSelection.ReadResult? = await withCheckedContinuation { continuation in
+                    readQueue.async {
+                        guard gate.isCurrent(ticket) else { continuation.resume(returning: nil); return }
+                        continuation.resume(returning: gate.runIfCurrent(ticket) {
+                            AccessibleSelection.readResult(pid: pid, start: start, end: end, shouldContinue: {
+                                gate.isCurrent(ticket) && AccessibilityPermission.isTrusted &&
+                                    (sourceBundleID.map { SelectionScope().allows($0) } ?? false)
+                            })
+                        } ?? .failure(.cancelled))
+                    }
                 }
-                guard !Task.isCancelled, self.generation == ticket, self.sourcePID == pid, let text,
-                      let selection = Selection(text, allowSearch: UserDefaults.standard.bool(forKey: SelectionSettings.searchKey)) else { return }
-                self.show(selection, at: anchor)
+                guard let outcome, !Task.isCancelled, gate.isCurrent(ticket), self.enabled, self.sourcePID == pid else { return }
+                switch outcome {
+                case .success(let text):
+                    guard let text,
+                          let selection = Selection(text, allowSearch: UserDefaults.standard.bool(forKey: SelectionSettings.searchKey)) else { return }
+                    self.show(selection, at: anchor)
+                case .failure(.permissionDenied):
+                    self.dismiss()
+                case .failure:
+                    return
+                }
             }
         default:
             if gesture != nil || pending != nil || panel != nil { dismiss() }
@@ -112,7 +131,7 @@ final class SelectionController {
             self?.dismiss()
         }, openSettings: openSettings, dismiss: { [weak self] in self?.dismiss() },
             hover: { [weak self] inside in self?.expireBar(paused: inside) },
-            resize: layout)
+            resize: layout, copy: { [weak self] text in self?.copyTranslation(text) ?? false })
         let host = NSHostingView(rootView: content)
         let size = host.fittingSize
         host.sizingOptions = []
@@ -132,8 +151,12 @@ final class SelectionController {
         }
     }
 
+    func copyTranslation(_ text: String, to pasteboard: NSPasteboard = .general) -> Bool {
+        PasteboardTextWriter.write(text, to: pasteboard)
+    }
+
     private func dismiss() {
-        generation &+= 1
+        readGate.invalidate()
         gesture = nil
         pending?.cancel(); pending = nil
         expiry?.cancel(); expiry = nil
