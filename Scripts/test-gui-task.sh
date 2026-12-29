@@ -148,7 +148,8 @@ released() {
     test "$child" -gt 1 && test "$group" -gt 1 || exit 1
     if [[ "$2" != closed ]]; then test "$grandchild" -gt 1; fi
     for i in {1..100}; do
-        if ! kill -0 -- "-$group" 2>/dev/null && ! kill -0 "$child" 2>/dev/null &&
+        if ! kill -0 -- "-$group" 2>/dev/null && ! kill -0 "$group" 2>/dev/null &&
+           ! kill -0 "$child" 2>/dev/null &&
            { [[ "$grandchild" = 0 ]] || ! kill -0 "$grandchild" 2>/dev/null; } && ! assertion "$1"; then
             echo "$2 released pid=$1 group=$group child=$child grandchild=$grandchild"
             return
@@ -200,7 +201,21 @@ start hung
 assertion "$wrapper"
 kill -STOP "$wrapper"
 sleep 3
-released "$wrapper" hung
-[[ $(ps -p "$wrapper" -o state=) == *T* ]] || { echo 'wrapper not stopped' >&2; exit 1; }
+read -r child grandchild group < hung
+test "$group" -gt 1
+# A stopped parent cannot waitpid. Darwin retains its two direct children as
+# zombies until CONT. Require no live group member and no grandchild before CONT,
+# then require every PID (including both zombies) to disappear after waitpid.
+if kill -0 -- "-$group" 2>/dev/null || kill -0 "$grandchild" 2>/dev/null || assertion "$wrapper"; then
+    echo 'hung wrapper still has a live group, grandchild or assertion' >&2; exit 1
+fi
+ps -axo pid=,ppid=,pgid=,state= | awk -v w="$wrapper" -v g="$group" -v c="$child" '
+    $1 == w && $4 ~ /^T/ { stopped=1 }
+    $3 == g || $1 == c || $1 == g {
+        if ($2 != w || ($1 != g && $1 != c) || $4 !~ /^Z/) bad=1
+    }
+    END { exit (!stopped || bad) }
+'
+echo "hung before CONT: group=$group has no live members, grandchild and assertion gone"
 kill -CONT "$wrapper"
 finished "$wrapper" hung 125
