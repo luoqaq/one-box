@@ -56,33 +56,51 @@ public enum CaptionVisibility {
     }
 }
 
-/// Accumulates highlight reading time only while every line of the translation is genuinely visible.
+/// A visible line earns a turn in the history slot. Only full visibility earns reading time.
 public struct CaptionReadingTracker {
+    // Never project visibility past the last sample. A cover detected on the next
+    // poll invalidates the entire interval since the preceding visible frame.
+    private var confirmed: [Int: TimeInterval] = [:]
+    private var exposure: [Int: CaptionHighlight] = [:]
     private var highlights: [Int: CaptionHighlight] = [:]
     public init() {}
 
     public mutating func retain(_ groups: [CaptionSegment]) {
         let ids = Set(groups.map(\.id))
+        confirmed = confirmed.filter { ids.contains($0.key) }
+        exposure = exposure.filter { ids.contains($0.key) }
         highlights = highlights.filter { ids.contains($0.key) }
     }
 
     public mutating func hide(groupID: Int, at time: TimeInterval) {
-        highlights[groupID, default: CaptionHighlight()].hide(at: time)
+        let end = confirmed[groupID] ?? time
+        exposure[groupID]?.hide(at: end)
+        highlights[groupID]?.hide(at: end)
     }
 
     public mutating func update(groupID: Int, translation: String, lineRects: [CGRect], viewports: [CGRect], occluders: [CGRect], paused: Bool, windowVisible: Bool, at time: TimeInterval) {
-        let visible = windowVisible && !paused && CaptionVisibility.allLinesVisible(lineRects: lineRects, viewports: viewports, occluders: occluders)
-        if visible { highlights[groupID, default: CaptionHighlight()].show(translation, at: time) }
-        else { highlights[groupID, default: CaptionHighlight()].hide(at: time) }
+        guard windowVisible, !paused, !translation.isEmpty else { hide(groupID: groupID, at: time); return }
+        let lines = CaptionVisibility.visibleLineIndices(lineRects: lineRects, viewports: viewports, occluders: occluders)
+        guard !lines.isEmpty else { hide(groupID: groupID, at: time); return }
+        exposure[groupID, default: CaptionHighlight()].show(translation, at: time)
+        if lines.count == lineRects.count { highlights[groupID, default: CaptionHighlight()].show(translation, at: time) }
+        else { highlights[groupID]?.hide(at: confirmed[groupID] ?? time) }
+        confirmed[groupID] = time
+    }
+
+    public func needsExposure(_ group: CaptionSegment, at time: TimeInterval) -> Bool {
+        (exposure[group.id] ?? CaptionHighlight()).needsReading(group.translation, at: confirmed[group.id] ?? time)
     }
 
     public func hasRead(_ group: CaptionSegment, at now: TimeInterval) -> Bool {
-        !(highlights[group.id] ?? CaptionHighlight()).needsReading(group.translation, at: now)
+        !(highlights[group.id] ?? CaptionHighlight()).needsReading(group.translation, at: confirmed[group.id] ?? now)
     }
 
     public func alpha(for groupID: Int, at now: TimeInterval, reduceMotion: Bool) -> Double {
-        highlights[groupID]?.alpha(at: now, reduceMotion: reduceMotion) ?? 0.38
+        guard let clock = exposure[groupID] else { return 0.38 }
+        let sampled = clock.alpha(at: confirmed[groupID] ?? now, reduceMotion: reduceMotion)
+        return sampled == 1 ? 1 : clock.alpha(at: now, reduceMotion: reduceMotion)
     }
 
-    public mutating func reset() { highlights.removeAll() }
+    public mutating func reset() { highlights.removeAll(); exposure.removeAll(); confirmed.removeAll() }
 }

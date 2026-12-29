@@ -42,6 +42,17 @@ public struct CaptionHistoryReview {
         offset = min(count, max(0, offset + (older ? 1 : -1)))
     }
 
+    public func selected(from prior: ArraySlice<CaptionSegment>, priority: [CaptionSegment], layout: CaptionViewport) -> [CaptionSegment] {
+        let candidates = prior.filter { !layout.compact || !$0.translation.isEmpty }
+        var ids = offset == 0 ? Set(priority.prefix(layout.capacity).map(\.id)) : []
+        let skip = min(max(0, offset - 1), max(0, candidates.count - 1))
+        for item in candidates.reversed().dropFirst(skip) {
+            if ids.count == layout.capacity { break }
+            ids.insert(item.id)
+        }
+        return prior.reversed().filter { ids.contains($0.id) }
+    }
+
     public mutating func resume() { offset = 0 }
 }
 

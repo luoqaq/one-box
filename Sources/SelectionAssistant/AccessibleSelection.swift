@@ -83,11 +83,19 @@ public enum AccessibleSelection {
                 guard let role = roleValue as? String else { return .success(nil) }
                 guard !editorRoles.contains(role) else { return .success(nil) }
                 switch optionalAttribute(node, kAXSubroleAttribute) {
-                case .success(let value): if value as? String == kAXSecureTextFieldSubrole { return .success(nil) }
+                case .success(let value):
+                    if let value {
+                        guard let subrole = value as? String, !subrole.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .failure(.queryFailed) }
+                        if subrole == kAXSecureTextFieldSubrole { return .success(nil) }
+                    }
                 case .failure(let failure): return .failure(failure)
                 }
                 switch optionalAttribute(node, "AXEditable") {
-                case .success(let value): if value as? Bool == true { return .success(nil) }
+                case .success(let value):
+                    if let value {
+                        guard CFGetTypeID(value) == CFBooleanGetTypeID(), let editable = value as? Bool else { return .failure(.queryFailed) }
+                        if editable { return .success(nil) }
+                    }
                 case .failure(let failure): return .failure(failure)
                 }
                 switch optionalElement(node, "AXHighestEditableAncestor") {
@@ -153,6 +161,7 @@ public enum AccessibleSelection {
             guard shouldContinue() else { return .failure(.cancelled) }
             switch optionalAttribute(node, kAXSelectedTextAttribute) {
             case .success(let value):
+                guard shouldContinue() else { return .failure(.cancelled) }
                 if let text = value as? String, !text.isEmpty { return .success(text) }
             case .failure(let failure): return .failure(failure)
             }
@@ -162,6 +171,7 @@ public enum AccessibleSelection {
                 guard let range else { continue }
                 guard shouldContinue() else { return .failure(.cancelled) }
                 let (error, text) = ops.stringForMarker(node, "AXStringForTextMarkerRange", range)
+                guard shouldContinue() else { return .failure(.cancelled) }
                 if error == .success {
                     if let text, !text.isEmpty { return .success(text) }
                 } else if error != .noValue && error != .attributeUnsupported {

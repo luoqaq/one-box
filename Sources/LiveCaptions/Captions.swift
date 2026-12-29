@@ -181,6 +181,8 @@ public final class CaptionSession {
     public var canClear: () -> Bool = { true }
     public var changed: () -> Void = {}
     public private(set) var groups: [CaptionSegment] = []
+    // Overflow snapshots remain reviewable without competing for live translation destinations.
+    public private(set) var snapshots: [CaptionSegment] = []
     public var pairs: [CaptionSegment] { groups.filter(\.finalized) }
     public var draft: String { originals ? splitter.draft.trimmingCharacters(in: .whitespaces) : "" }
     public var frozen: String { originals ? pending.first?.source ?? "" : "" }
@@ -290,7 +292,7 @@ public final class CaptionSession {
             groups.removeAll { group in
                 group.translation.isEmpty && pending.contains { $0.id == group.id }
             }
-        } else if !keep { groups = [] }
+        } else if !keep { groups = []; snapshots = [] }
         seals = []
         pending = []
         flight = nil
@@ -318,7 +320,7 @@ public final class CaptionSession {
         case .sound: quiet = false
         case .delay(let flag): delayed = flag
         case .fade:
-            if !awaitingFreshAudio && pending.isEmpty && draftKey == nil && canClear() && ProcessInfo.processInfo.systemUptime - lastTranslation >= CaptionHighlight.readingTime { groups = [] }
+            if !awaitingFreshAudio && pending.isEmpty && draftKey == nil && canClear() && ProcessInfo.processInfo.systemUptime - lastTranslation >= CaptionHighlight.readingTime { groups = []; snapshots = [] }
         case .failure(let error): return end(.error(error))
         case let .hypothesis(text, at, final):
             let revised = splitter.revisesSeals(text)
@@ -432,6 +434,7 @@ public final class CaptionSession {
             run?.cancelTranslation()
             flight = nil
         }
+        snapshots.removeAll { invalid.contains($0.id) }
         groups.removeAll { invalid.contains($0.id) }
         if !retainDraft { resetDraft() }
         seals = Array(anchors.prefix(complete.count))
@@ -458,18 +461,23 @@ public final class CaptionSession {
     }
 
     private func evictReadGroup() -> Int? {
-        guard let index = groups.firstIndex(where: { group in
-            // Empty text can be marked read before its first translation. Only
-            // retired groups are disposable, never a live draft or its request.
+        var fallback: Int?
+        for (index, group) in groups.enumerated() {
             guard group.id != draftKey?.id, group.id != flight?.group.id, group.id != candidate?.id,
                   !pending.contains(where: { $0.id == group.id }),
-                  group.finalized || !seals.contains(where: { $0.id == group.id }) else { return false }
-            return hasRead?(group) ?? canClear()
-        }) else {
+                  group.finalized || !seals.contains(where: { $0.id == group.id }) else { continue }
+            if hasRead?(group) ?? canClear() {
+                groups.remove(at: index)
+                return index
+            }
+            if fallback == nil && group.finalized { fallback = index }
+        }
+        guard let index = fallback else {
             end(.error(.overloaded))
             return nil
         }
-        groups.remove(at: index)
+        snapshots.append(groups.remove(at: index))
+        if snapshots.count > 32 { snapshots.removeFirst() }
         return index
     }
 

@@ -61,7 +61,11 @@ private final class ReadingLine: NSView {
         storage.addLayoutManager(layout)
         layout.addTextContainer(container)
         layout.ensureLayout(for: container)
-        let localTop = NSPoint(x: 0, y: field.isFlipped ? field.bounds.minY : field.bounds.maxY)
+        // The wrapping label includes extra vertical padding. Overflow is bottom-aligned,
+        // so anchor the last measured fragment to the label bottom, not its padded top.
+        let padding = max(0, field.bounds.height - layout.usedRect(for: container).maxY)
+        let inset = field.frame.height > bounds.height ? padding : 0
+        let localTop = NSPoint(x: 0, y: field.isFlipped ? field.bounds.minY + inset : field.bounds.maxY - inset)
         let topInScreen = window.convertToScreen(NSRect(origin: field.convert(localTop, to: nil), size: .zero)).origin
         var rects = [CGRect]()
         layout.enumerateLineFragments(forGlyphRange: NSRange(location: 0, length: layout.numberOfGlyphs)) { _, usedRect, _, _, _ in
@@ -169,7 +173,7 @@ final class CaptionReadingView: NSView {
         let animate = !reduceMotion && session.phase == .running && !groups.isEmpty && lastSize == bounds.size
             && originals == session.originals && self.style.englishSize == style.englishSize && self.style.chineseSize == style.chineseSize
         if newFocus { exitReview?.cancel(); review.resume() }
-        groups = session.groups
+        groups = session.snapshots + session.groups
         tracker.retain(groups)
         self.style = style
         originals = session.originals
@@ -201,26 +205,20 @@ final class CaptionReadingView: NSView {
 
     private func arrange(at time: TimeInterval, animateText: Bool = false, newFocus: Bool = false) {
         guard let current = groups.last else { return }
+        lastVisibilityCheck = time
         let en = NSFont.systemFont(ofSize: CGFloat(style.englishSize))
         let zh = NSFont.systemFont(ofSize: CGFloat(style.chineseSize), weight: .medium)
         let enMin = originals ? ceil(en.ascender - en.descender + en.leading) + 2 : 0
         let zhMin = ceil(zh.ascender - zh.descender + zh.leading) + 2
         let scrollOffset = review.offset
         let prior = groups.dropLast()
-        let priority = prior.filter { unread($0, at: time) }
+        let priority = prior.filter { tracker.needsExposure($0, at: time) }
         let desired = height(style: style, originals: originals, width: bounds.width) - (originals ? 48 : 27) - 14
         let layout = CaptionViewport(size: bounds.size, english: enMin, chinese: zhMin, desired: desired,
                                      unread: priority.count, scrolling: scrollOffset > 0, hasHistory: !prior.isEmpty)
         let side = layout.sideWidth > 0
         let gap = layout.gap, row = layout.rowHeight, capacity = layout.capacity
-        let candidates = prior.filter { !layout.compact || !$0.translation.isEmpty }
-        var selected = scrollOffset == 0 ? Array(priority.prefix(capacity)) : []
-        let skip = min(max(0, scrollOffset - 1), max(0, candidates.count - 1))
-        for item in candidates.reversed().dropFirst(skip) where selected.count < capacity {
-            if !selected.contains(where: { $0.id == item.id }) { selected.append(item) }
-        }
-        let selectedIDs = Set(selected.map(\.id))
-        selected = prior.reversed().filter { selectedIDs.contains($0.id) }
+        let selected = review.selected(from: prior, priority: priority, layout: layout)
         waiting = priority.count > capacity && scrollOffset == 0
         let count = selected.count
         let rowSpace = CGFloat(count) * (row + 4) - 4
@@ -269,6 +267,7 @@ final class CaptionReadingView: NSView {
                       enHeight: bilingual ? 21 + (side ? 0 : extraEN) : 0, now: time)
             top = past.restingY - 4
         }
+        let covers = paused ? [] : occluders()
         var observed = Set<Int>()
         func observe(_ group: CaptionSegment, line: ReadingLine) {
             observed.insert(group.id)
@@ -281,7 +280,7 @@ final class CaptionReadingView: NSView {
             let contentScreen = window.contentView.map { window.convertToScreen($0.convert($0.bounds, to: nil)) } ?? viewScreen
             let windowVisible = window.isVisible && window.occlusionState.contains(.visible)
             tracker.update(groupID: group.id, translation: group.translation, lineRects: line.textLineScreenRects(),
-                           viewports: [viewScreen, lineClipScreen, contentScreen], occluders: occluders(),
+                           viewports: [viewScreen, lineClipScreen, contentScreen], occluders: covers,
                            paused: paused, windowVisible: windowVisible, at: time)
         }
         observe(current, line: chinese)
@@ -310,13 +309,7 @@ final class CaptionReadingView: NSView {
         let time = now
         let p = motion.progress(at: time)
         // External windows can cover/uncover lines without changing our occlusionState; re-check visible lines periodically.
-        if !paused, time - lastVisibilityCheck >= 0.2, groups.contains(where: { unread($0, at: time) }) {
-            lastVisibilityCheck = time
-            arrange(at: time)
-        }
-        if waiting && !paused && history.contains(where: { past in
-            groups.contains { $0.id == past.groupID && !unread($0, at: time) }
-        }) {
+        if !paused, time - lastVisibilityCheck >= 0.2, waiting || groups.contains(where: { unread($0, at: time) }) {
             arrange(at: time)
         }
         var moving = p < 1
@@ -324,10 +317,12 @@ final class CaptionReadingView: NSView {
             let alpha = tracker.alpha(for: past.groupID, at: time, reduceMotion: reduced)
             past.alphaValue = max(alpha, 1 - 0.62 * p)
             past.setFrameOrigin(NSPoint(x: past.frame.minX, y: past.restingY + (1 - p) * past.shift))
-            if alpha > 0.38 { moving = true }
+            if alpha > 0.38 && alpha < 1 { moving = true }
         }
         let movingEN = english.step(time), movingZH = chinese.step(time)
-        let hasUnread = groups.contains { unread($0, at: time) }
+        let hasUnread = waiting || groups.contains { group in
+            (group.id == groups.last?.id || history.contains { $0.groupID == group.id }) && unread(group, at: time)
+        }
         let settled = !moving && !movingEN && !movingZH
         if paused || (settled && !hasUnread) {
             timer?.invalidate()

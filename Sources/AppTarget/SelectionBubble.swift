@@ -1,7 +1,6 @@
 import AppKit
 import SwiftUI
 import LiveCaptions
-import ClipboardHistory
 import SelectionAssistant
 import OneBoxUI
 
@@ -123,6 +122,7 @@ struct SelectionShadow: View {
 
 struct SelectionBubble: View {
     let item: Selection
+    let access: SelectionAccess
     let sourceName: String
     let excludeSource: () -> Void
     let openSettings: () -> Void
@@ -159,12 +159,12 @@ struct SelectionBubble: View {
         .task(id: mode) {
             guard mode == .translating else { return }
             do {
-                let result = try await LocalTranslation.shared.translate(item.text)
-                guard !Task.isCancelled else { return }
+                let result = try await access.translate { try await LocalTranslation.shared.translate(item.text) }
+                guard !Task.isCancelled, access.check() else { return }
                 message = result
                 mode = .translated
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, access.check() else { return }
                 if !LocalTranslation.available {
                     message = "未找到本机 Hy-MT3 模型或运行程序。"
                     mode = .missingModel
@@ -239,6 +239,7 @@ struct SelectionBubble: View {
             }.padding(.leading, 7)
             ForEach(Selection.Platform.allCases, id: \.self) { platform in
                 Button {
+                    guard access.check() else { return }
                     guard let url = item.url(for: platform), NSWorkspace.shared.open(url) else { NSSound.beep(); return }
                     dismiss()
                 } label: {
@@ -273,7 +274,7 @@ struct SelectionBubble: View {
                         Button("打开划词助手") { dismiss(); openSettings() }
                     } else if mode == .failed { Button("重试", action: translate) }
                     else {
-                        Button { copied = copy(message) } label: {
+                        Button { copied = access.check() && copy(message) } label: {
                             Label(copied ? "已复制" : "复制译文", systemImage: copied ? "checkmark" : "doc.on.doc")
                         }
                     }

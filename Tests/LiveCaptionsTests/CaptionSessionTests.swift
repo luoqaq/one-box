@@ -463,8 +463,20 @@ struct CaptionSessionTests {
             run.emit(.translated(id, "字幕\(id)"))
             await rig.drain()
         }
-        #expect(session.groups.first?.translation == "字幕1")
-        #expect(session.phase == .error(.overloaded) || session.groups.count == 33)
+        #expect(session.phase == .running && run.stops == 0)
+        #expect(session.groups.count == 32 && session.reading.current?.translation == "字幕33")
+        #expect(session.snapshots.map(\.translation) == ["字幕1"])
+        for id in 34...70 {
+            run.emit(.hypothesis("Line \(id)!", Double(id), true))
+            run.emit(.translated(id, "字幕\(id)"))
+            await rig.drain()
+        }
+        #expect(session.snapshots.count == 32 && session.groups.count == 32)
+        #expect((session.snapshots + session.groups).map(\.translation) == (7...70).map { "字幕\($0)" })
+        session.pause()
+        #expect(session.snapshots.count == 32)
+        session.pause(clear: true)
+        #expect(session.snapshots.isEmpty)
         session.stop()
     }
 
@@ -650,12 +662,8 @@ struct CaptionSessionTests {
         await rig.drain()
         #expect(session.reading.current == tail)
         #expect(session.groups.count <= 32 && session.groups.count == Set(session.groups.map(\.id)).count)
-        if hasReadHistory {
-            #expect(session.phase == .running && session.reading.previous == go)
-        } else {
-            #expect(session.phase == .error(.overloaded) && run.stops == 1)
-            #expect(session.pairs == history)
-        }
+        #expect(session.phase == .running && session.reading.previous == go && run.stops == 0)
+        #expect(session.snapshots == (hasReadHistory ? [] : [history[0]]))
         run.emit(.translated(31, "走"))
         run.emit(.translated(32, "等待"))
         await rig.drain()
@@ -670,28 +678,12 @@ struct CaptionSessionTests {
         run.emit(.translated(32, "旧等待"))
         run.emit(.translated(33, "旧尾句"))
         await rig.drain()
-        #expect(run.submitted.count == (hasReadHistory ? 33 : 31))
-        if hasReadHistory {
-            #expect(run.submitted.suffix(3).map(\.source) == ["Go!", "Wait!", "Tail."])
-            #expect(session.pairs.suffix(3).map(\.source) == ["Wait!", "Go!", "Tail."])
-            #expect(session.pairs.suffix(3).map(\.translation) == ["等待", "走", "尾句"])
-            #expect(session.reading.previous?.id == go.id && session.reading.current?.id == tail.id)
-            #expect(Array(session.pairs.prefix(29)) == Array(history.dropFirst()))
-        } else {
-            #expect(session.pairs == history && session.reading.current == tail)
-            session.hasRead = { $0.id == 1 }
-            session.play()
-            let resumed = try #require(rig.runs.last)
-            run.emit(.translated(31, "过期"))
-            resumed.emit(.hypothesis("Fresh!", 1, true))
-            await rig.drain()
-            let fresh = try #require(resumed.submitted.first)
-            resumed.emit(.translated(fresh.id, "新句"))
-            await rig.drain()
-            #expect(session.phase == .running && session.reading.current?.translation == "新句")
-            #expect(session.pairs.dropLast() == history[...])
-            #expect(resumed.submitted.count == 1)
-        }
+        #expect(run.submitted.count == 33)
+        #expect(run.submitted.suffix(3).map(\.source) == ["Go!", "Wait!", "Tail."])
+        #expect(session.pairs.suffix(3).map(\.source) == ["Wait!", "Go!", "Tail."])
+        #expect(session.pairs.suffix(3).map(\.translation) == ["等待", "走", "尾句"])
+        #expect(session.reading.previous?.id == go.id && session.reading.current?.id == tail.id)
+        #expect(Array(session.pairs.prefix(29)) == Array(history.dropFirst()))
         session.stop()
     }
 

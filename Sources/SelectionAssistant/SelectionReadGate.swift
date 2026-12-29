@@ -16,6 +16,7 @@ public final class SelectionReadGate: @unchecked Sendable {
 
     public func runIfCurrent<T>(_ ticket: Int, work: () -> T) -> T? {
         guard isCurrent(ticket) else { return nil }
-        return work()
+        let result = work()
+        return isCurrent(ticket) ? result : nil
     }
 }

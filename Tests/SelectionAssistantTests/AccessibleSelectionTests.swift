@@ -223,6 +223,75 @@ private final class ResultBox: @unchecked Sendable {
     var value: String? { get { lock.withLock { raw } } set { lock.withLock { raw = newValue } } }
 }
 
+@MainActor
+@Test func revocationWhileShowingOrTranslatingClosesOnlyThatBubble() async throws {
+    for translating in [false, true] {
+        var trusted = true, visible = true, interrupted = false
+        let access = SelectionAccess(allowed: { trusted }, revoked: { visible = false })
+        let other = SelectionAccess(allowed: { true }, revoked: { Issue.record("unrelated request revoked") })
+        defer { other.cancel() }
+        let job = Task { @MainActor in
+            try await access.translate {
+                trusted = false
+                do { try await Task.sleep(for: .seconds(2)) } catch { interrupted = true }
+                return "late result"
+            }
+        }
+        if !translating { job.cancel(); trusted = false }
+        for _ in 0..<100 where visible { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(!visible)
+        trusted = true
+        #expect(!access.check())
+        let text = try? await job.value
+        #expect(text == nil && interrupted == translating)
+        let next = try await other.translate { "fresh" }
+        #expect(next == "fresh")
+    }
+}
+
+@MainActor
+@Test func revokedBeforeNextPollRejectsTranslationImmediately() async {
+    var trusted = true, visible = true
+    let access = SelectionAccess(allowed: { trusted }, revoked: { visible = false })
+    let output = try? await access.translate { trusted = false; return "late" }
+    #expect(output == nil && !visible)
+}
+
+@Test func revokedWhileAXIsReturningText() {
+    let fixture = AXFixture(), revoked = CancellationFlag()
+    var operations = fixture.operations()
+    let copy = operations.copyAttribute
+    operations.copyAttribute = { node, name in
+        let response = copy(node, name)
+        if name == kAXSelectedTextAttribute { revoked.stop() }
+        return response
+    }
+    let result = AccessibleSelection.readResult(pid: 9101, start: .zero, end: .zero, operations: operations,
+                                                shouldContinue: { !revoked.isStopped })
+    #expect(result == .failure(.cancelled))
+}
+
+@Test func revokedDuringReadDiscardsTheReturningValue() {
+    let gate = SelectionReadGate()
+    let old = gate.ticket
+    let result = gate.runIfCurrent(old) {
+        gate.invalidate()
+        return "stale selection"
+    }
+    #expect(result == nil)
+}
+
+@Test func malformedSafetyAttributesBlockText() {
+    for (name, value) in [("AXEditable", "unknown" as Any), ("AXEditable", 2 as Any),
+                          (kAXSubroleAttribute, 42 as Any), (kAXSubroleAttribute, " " as Any)] {
+        let fixture = AXFixture()
+        fixture.set(fixture.text, name, value: value)
+        let result = AccessibleSelection.readResult(pid: 9101, start: .zero, end: .zero, operations: fixture.operations())
+        #expect(result == .failure(.queryFailed))
+        #expect(fixture.selectedReads == 0)
+    }
+}
+
 @Test func nonElementFocusValueFailsClosedInsteadOfTreatingAsAbsent() {
     let fixture = AXFixture()
     fixture.set(fixture.app, kAXFocusedUIElementAttribute, value: "not-an-ax-element" as CFTypeRef)

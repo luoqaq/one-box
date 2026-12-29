@@ -18,6 +18,12 @@ final class SelectionController {
     private var panel: NSPanel?
     private let queue = DispatchQueue(label: "onebox.selection.ax", qos: .userInitiated)
     private let readGate = SelectionReadGate()
+    private var access: SelectionAccess?
+    private let trusted: @Sendable () -> Bool
+
+    init(trusted: @escaping @Sendable () -> Bool = { AccessibilityPermission.isTrusted }) {
+        self.trusted = trusted
+    }
 
     func setEnabled(_ enabled: Bool) {
         guard enabled != self.enabled else { return }
@@ -47,7 +53,7 @@ final class SelectionController {
 
     private var sourcePID: pid_t? {
         guard let front = NSWorkspace.shared.frontmostApplication,
-              let id = front.bundleIdentifier, SelectionSettings.allowed(id), AccessibilityPermission.isTrusted else { return nil }
+              let id = front.bundleIdentifier, SelectionSettings.allowed(id), trusted() else { return nil }
         return front.processIdentifier
     }
 
@@ -62,7 +68,7 @@ final class SelectionController {
                   event.clickCount >= 2 || hypot(end.x - start.x, end.y - start.y) > 3 else { return }
             let anchor = NSEvent.mouseLocation
             let ticket = readGate.ticket
-            let gate = readGate, readQueue = queue
+            let gate = readGate, readQueue = queue, trusted = self.trusted
             let sourceBundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
             pending = Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(150))
@@ -72,7 +78,7 @@ final class SelectionController {
                         guard gate.isCurrent(ticket) else { continuation.resume(returning: nil); return }
                         continuation.resume(returning: gate.runIfCurrent(ticket) {
                             AccessibleSelection.readResult(pid: pid, start: start, end: end, shouldContinue: {
-                                gate.isCurrent(ticket) && AccessibilityPermission.isTrusted &&
+                                gate.isCurrent(ticket) && trusted() &&
                                     (sourceBundleID.map { SelectionScope().allows($0) } ?? false)
                             })
                         } ?? .failure(.cancelled))
@@ -98,6 +104,10 @@ final class SelectionController {
     private func show(_ item: Selection, at anchor: CGPoint) {
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(anchor) }),
               let app = NSWorkspace.shared.frontmostApplication, let id = app.bundleIdentifier else { return }
+        let access = SelectionAccess(allowed: { [trusted] in trusted() && SelectionScope().allows(id) },
+                                     revoked: { [weak self] in self?.dismiss() })
+        self.access = access
+        guard access.check() else { return }
         let window = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.isFloatingPanel = true
@@ -126,7 +136,7 @@ final class SelectionController {
         }
         panel = window
         let name = app.localizedName ?? id
-        let content = SelectionBubble(item: item, sourceName: name, excludeSource: { [weak self] in
+        let content = SelectionBubble(item: item, access: access, sourceName: name, excludeSource: { [weak self] in
             SelectionScope().exclude(id, name: name)
             self?.dismiss()
         }, openSettings: openSettings, dismiss: { [weak self] in self?.dismiss() },
@@ -157,6 +167,8 @@ final class SelectionController {
 
     private func dismiss() {
         readGate.invalidate()
+        access?.cancel()
+        access = nil
         gesture = nil
         pending?.cancel(); pending = nil
         expiry?.cancel(); expiry = nil
