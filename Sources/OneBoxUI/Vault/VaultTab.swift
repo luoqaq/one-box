@@ -431,6 +431,7 @@ struct VaultTab: View {
 
     private func operationsCard(_ entry: VaultEntry, isNarrow: Bool) -> some View {
         let identity = entry.identity
+        let testTitle = isNarrow ? "测试" : "测试提醒"
         let activeChannels = notifyConfig.activeChannelNames
         let notifySubtitle: String = {
             if !entry.pending.isEmpty {
@@ -495,7 +496,7 @@ struct VaultTab: View {
                             .opacity(sending ? 0.6 : 1)
                         }
                         VaultCompactActionButton(
-                            title: isNarrow ? "测试" : "测试提醒",
+                            title: testTitle,
                             tint: OB.ink,
                             fill: OB.btnFill
                         ) {
@@ -531,7 +532,7 @@ struct VaultTab: View {
                 }
 
                 if showNotifyConfig {
-                    notifyConfigPanel
+                    notifyConfigPanel(testTitle: testTitle)
                         .padding(.top, 12)
                 }
             }
@@ -635,8 +636,13 @@ struct VaultTab: View {
         .vaultCard()
     }
 
-    private var notifyConfigPanel: some View {
+    private func notifyConfigPanel(testTitle: String) -> some View {
         VStack(alignment: .leading, spacing: 12) {
+            Text("「\(testTitle)」会向所有已开启的渠道发送测试消息，并补发本条目的待投记录。系统通知显示在本机，飞书发到所配群，Orca Bot 私信本人。")
+                .font(.system(size: 11))
+                .foregroundColor(OB.ink2)
+                .fixedSize(horizontal: false, vertical: true)
+
             // 通道 1：macOS 原生系统通知
             HStack(alignment: .center, spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -682,7 +688,7 @@ struct VaultTab: View {
                                     .background(Capsule().fill(OB.greenSoft))
                             }
                         }
-                        Text("直连飞书群机器人，URL 与可选加签密钥均加密存入本机钥匙串")
+                        Text("群内成员可见。Webhook 和加签密钥加密保存在本机钥匙串。")
                             .font(.system(size: 11))
                             .foregroundColor(OB.ink2)
                             .fixedSize(horizontal: false, vertical: true)
@@ -1732,14 +1738,6 @@ private struct SecureInput: NSViewRepresentable {
         field.maximumNumberOfLines = 1
         field.lineBreakMode = .byTruncatingTail
         field.cell?.isScrollable = true
-        field.placeholderAttributedString = NSAttributedString(
-            string: title,
-            attributes: [
-                .font: NSFont.systemFont(ofSize: 13),
-                .foregroundColor: VaultStyle.placeholderNSColor
-            ]
-        )
-        field.setAccessibilityLabel(title)
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         field.delegate = context.coordinator
         field.onFocusChange = { focused in
@@ -1752,6 +1750,15 @@ private struct SecureInput: NSViewRepresentable {
 
     func updateNSView(_ view: VaultNSSecureTextField, context: Context) {
         context.coordinator.onSubmit = onSubmit
+        guard view.placeholderAttributedString?.string != title else { return }
+        view.placeholderAttributedString = NSAttributedString(
+            string: title,
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 13),
+                .foregroundColor: VaultStyle.placeholderNSColor
+            ]
+        )
+        view.setAccessibilityLabel(title)
     }
 
     final class Coordinator: NSObject, NSTextFieldDelegate {
@@ -1938,11 +1945,19 @@ private struct VaultFeishuConfigEditor: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             VStack(alignment: .leading, spacing: 3) {
-                Text("① 飞书群设置 → 群机器人　② 添加自定义机器人　③ 粘贴 Webhook，保存后点「测试飞书」")
+                Text("① 飞书群设置 → 群机器人　② 添加自定义机器人　③ 粘贴 Webhook，点「保存飞书配置」。")
                     .font(.system(size: 11))
                     .foregroundColor(OB.ink2)
                     .fixedSize(horizontal: false, vertical: true)
-                Text("若机器人开启了「签名校验」，请将安全设置中的密钥粘贴到 Secret。未开启可留空。")
+                Text(status.hasWebhookURL
+                     ? "「测试飞书」只向已保存的 Webhook 所在群发一条测试消息，不补发记录。"
+                     : "保存后会出现「测试飞书」，只向该机器人所在群发一条测试消息，不补发记录。")
+                    .font(.system(size: 11))
+                    .foregroundColor(OB.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(status.hasSecret
+                     ? "已保存加签密钥。留空会保留原密钥，取消加签请勾选「移除加签」后保存。"
+                     : "若机器人开启了「签名校验」，请将安全设置中的密钥粘贴到 Secret。未开启可留空。")
                     .font(.system(size: 11))
                     .foregroundColor(OB.ink2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -2098,6 +2113,12 @@ private struct NewVaultEntry: View {
     let add: (VaultIdentity) throws -> Void
 
     var body: some View {
+        ScrollViewReader { proxy in
+            form(proxy)
+        }
+    }
+
+    private func form(_ proxy: ScrollViewProxy) -> some View {
         VStack(spacing: 0) {
             // 顶部标题栏
             HStack(alignment: .top, spacing: 12) {
@@ -2175,6 +2196,7 @@ private struct NewVaultEntry: View {
                             placeholder: "多个标签用 | 分隔，如：锁定账户：|交易密码：",
                             text: $labels
                         )
+                        .id("requiredLabels")
 
                         HStack(spacing: 6) {
                             Image(systemName: "lock.shield")
@@ -2223,6 +2245,7 @@ private struct NewVaultEntry: View {
                     entry.windowRule.labels = labels.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                     guard !entry.windowRule.labels.contains("") else {
                         errorText = "请填写窗口中的静态标签，多个标签用 | 分隔。"
+                        proxy.scrollTo("requiredLabels", anchor: .center)
                         return
                     }
                     entry.codeSignRequirement = signature.isEmpty ? nil : signature

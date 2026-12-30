@@ -332,6 +332,32 @@ struct VaultTests {
         #expect(audit.first?.contains("测试提醒") == true)
     }
 
+    @Test("测试提醒向全部已开启渠道发送本条目的测试消息和积压记录")
+    func testReminderIncludesPendingAndAllEnabledChannels() throws {
+        let store = VaultStore(drillID: UUID())
+        defer { try? FileManager.default.removeItem(at: store.dir) }
+        var config = VaultNotifyConfig.defaultConfig(orcaInstalled: false)
+        config.feishuWebhookEnabled = true
+        try store.saveNotifyConfig(config)
+        try store.update(.eastmoney) { $0.record("隔离待补记录") }
+        var delivered: [String: String] = [:]
+        let notifier = VaultNotifier(
+            deliverMacOS: { delivered["macOS"] = $0; return true },
+            deliverFeishu: { delivered["group"] = $0; return true },
+            deliverOrca: { message, _ in delivered["private"] = message; return true }
+        )
+        let success = try store.notify("eastmoney", test: true) {
+            notifier.deliver($0, config: store.loadNotifyConfig(orcaInstalled: false))
+        }
+        #expect(success)
+        #expect(Set(delivered.keys) == ["macOS", "group"])
+        #expect(delivered["macOS"] == delivered["group"])
+        #expect(delivered["group"]?.contains("隔离待补记录") == true)
+        #expect(delivered["group"]?.contains("测试提醒") == true)
+        let pending = try store.locked { $0.first?.pending }
+        #expect(pending?.isEmpty == true)
+    }
+
     // MARK: - 4. 选 App 自动生成条目 ID
 
     @Test("选取应用读取真实 Bundle 元数据，不启动应用且保留用户自定义 ID")
