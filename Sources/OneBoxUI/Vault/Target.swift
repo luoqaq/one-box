@@ -37,30 +37,64 @@ func windowIDs(_ pid: pid_t) throws -> Set<CGWindowID> {
         .compactMap { $0[kCGWindowNumber as String] as? CGWindowID })
 }
 
+// 仅有容器、标题栏或确认按钮不能证明已进入应用页面。
+struct VaultPageEvidence: Equatable {
+    private var actions = Set<String>()
+    private var hasData = false
+    private var hasText = false
+    private(set) var hasWarning = false
+
+    var hasContent: Bool { (hasData && hasText) || actions.count >= 3 }
+
+    mutating func observe(role: String, subrole: String?, text: String?) {
+        if ["AXAlert", "AXSheet"].contains(role) ||
+            ["AXAlert", "AXApplicationAlert", "AXSystemDialog", "AXDialog"].contains(subrole) {
+            hasWarning = true
+        }
+        let value = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if role == "AXRow" || role == "AXCell" { hasData = true }
+        if role == "AXStaticText" && !value.isEmpty { hasText = true }
+        if role == "AXStaticText" || role == "AXWindow" {
+            if ["错误", "失败", "异常", "重试", "有误", "不正确", "不匹配", "超时", "请稍候", "请重试", "已锁定", "被锁定", "警告", "无法解锁",
+                "error", "failed", "incorrect", "invalid", "try again"].contains(where: value.localizedCaseInsensitiveContains) {
+                hasWarning = true
+            }
+        }
+        if ["AXLink", "AXRadioButton", "AXCheckBox", "AXButton"].contains(role),
+           !value.isEmpty, subrole == nil || subrole == "AXUnknown",
+           !["确定", "取消", "关闭", "重试", "返回", "帮助", "ok", "cancel", "close", "retry"].contains(value.lowercased()) {
+            actions.insert(value)
+        }
+    }
+}
+
 struct VaultWindowProbe: Equatable {
     let childCount: Int
     let matchedLabels: Set<String>
     let hasSecureField: Bool
     let hasSubmitButton: Bool
     let hasNestedDialog: Bool
+    let page: VaultPageEvidence
 
     init(
         childCount: Int,
         matchedLabels: Set<String>,
         hasSecureField: Bool,
         hasSubmitButton: Bool,
-        hasNestedDialog: Bool = false
+        hasNestedDialog: Bool = false,
+        page: VaultPageEvidence = VaultPageEvidence()
     ) {
         self.childCount = childCount
         self.matchedLabels = matchedLabels
         self.hasSecureField = hasSecureField
         self.hasSubmitButton = hasSubmitButton
         self.hasNestedDialog = hasNestedDialog
+        self.page = page
     }
 
     /// 原窗口内已有渲染子控件且全部解锁特征（标签、安全输入框、提交按钮）均已消失。
     var unlockFeaturesCleared: Bool {
-        childCount > 0 && matchedLabels.isEmpty && !hasSecureField && !hasSubmitButton && !hasNestedDialog
+        childCount > 0 && page.hasContent && !page.hasWarning && matchedLabels.isEmpty && !hasSecureField && !hasSubmitButton && !hasNestedDialog
     }
 }
 
@@ -97,6 +131,7 @@ struct VaultUnlockPollTracker {
             closedCount = 0
             if let probe = originalWindowProbe {
                 try ensure(!probe.hasNestedDialog, "出现额外对话框")
+                try ensure(!probe.page.hasWarning, "出现异常提示")
                 if probe.unlockFeaturesCleared {
                     inPlaceClearedCount += 1
                     if inPlaceClearedCount >= requiredStablePolls {
@@ -133,6 +168,7 @@ func inspectWindowProbe(
     var hasSecureField = false
     var hasSubmitButton = false
     var hasNestedDialog = false
+    var page = VaultPageEvidence()
 
     // 不支持某个可选属性是正常情况，通信失败则整轮作废，不能当作控件消失。
     var readable = true
@@ -148,23 +184,25 @@ func inspectWindowProbe(
     while let node = stack.popLast() {
         visited += 1
         guard visited <= maxNodes, let role = read(node, "AXRole") as? String else { return nil }
-        if visited > 1 {
-            let subrole = read(node, "AXSubrole") as? String
-            if role == "AXSheet" || subrole == "AXDialog" || subrole == "AXSystemDialog" {
-                hasNestedDialog = true
-            }
-            if role == "AXStaticText", let text = read(node, "AXValue") as? String,
-               requiredLabels.contains(text) {
-                matchedLabels.insert(text)
-            }
-            if role == "AXTextField" && (subrole == rule.secureField ||
-                (preset && read(node, "AXRoleDescription") as? String == "secure text field")) {
-                hasSecureField = true
-            }
-            if role == "AXButton", read(node, "AXTitle") as? String == rule.button {
-                hasSubmitButton = true
-            }
+        let subrole = read(node, "AXSubrole") as? String
+        var text: String?
+        if role == "AXStaticText" {
+            text = read(node, "AXValue") as? String
+            if let text, requiredLabels.contains(text) { matchedLabels.insert(text) }
+        } else if ["AXWindow", "AXButton", "AXLink", "AXRadioButton", "AXCheckBox"].contains(role) {
+            text = read(node, "AXTitle") as? String
         }
+        // 原窗口本身可一直保留 AXDialog 子角色，嵌套对话框则必须拦截。
+        let rootDialog = visited == 1 && subrole == rule.subrole && subrole == "AXDialog"
+        page.observe(role: role, subrole: rootDialog ? nil : subrole, text: text)
+        if visited > 1 && (role == "AXSheet" || subrole == "AXDialog" || subrole == "AXSystemDialog") {
+            hasNestedDialog = true
+        }
+        if role == "AXTextField" && (subrole == rule.secureField ||
+            (preset && read(node, "AXRoleDescription") as? String == "secure text field")) {
+            hasSecureField = true
+        }
+        if role == "AXButton", text == rule.button { hasSubmitButton = true }
         if let value = read(node, "AXChildren") {
             guard let children = value as? [AXUIElement], visited + stack.count + children.count <= maxNodes else { return nil }
             stack.append(contentsOf: children)
@@ -177,7 +215,8 @@ func inspectWindowProbe(
         matchedLabels: matchedLabels,
         hasSecureField: hasSecureField,
         hasSubmitButton: hasSubmitButton,
-        hasNestedDialog: hasNestedDialog
+        hasNestedDialog: hasNestedDialog,
+        page: page
     )
 }
 

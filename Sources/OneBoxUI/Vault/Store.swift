@@ -34,6 +34,28 @@ struct VaultIdentity: Codable, Equatable {
         bundleId: "com.eastmoney.explore", appPath: "/Applications/东方财富 2.app",
         codeSignRequirement: #"identifier "com.eastmoney.explore" and anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.9] exists"#)
 
+    mutating func applyApplication(_ url: URL) {
+        let previousID = VaultIdentityHelper.suggestedID(appName: self.name, bundleId: self.bundleId, appPath: self.appPath)
+        self.appPath = url.path
+        let bundle = Bundle(url: url)
+        self.bundleId = bundle?.bundleIdentifier ?? ""
+        let bundleName = (bundle?.localizedInfoDictionary?["CFBundleDisplayName"] as? String)
+            ?? (bundle?.infoDictionary?["CFBundleDisplayName"] as? String)
+            ?? (bundle?.infoDictionary?["CFBundleName"] as? String)
+        let display = bundleName ?? FileManager.default.displayName(atPath: url.path)
+        let cleanName = display.hasSuffix(".app") ? String(display.dropLast(4)) : display
+        if !cleanName.isEmpty {
+            self.name = cleanName
+        }
+        if self.id.isEmpty || self.id == previousID {
+            self.id = VaultIdentityHelper.suggestedID(
+                appName: self.name,
+                bundleId: self.bundleId,
+                appPath: self.appPath
+            )
+        }
+    }
+
     func validate() throws {
         if id == Self.eastmoney.id {
             return try ensure(self == .eastmoney, "预置规则不可修改")

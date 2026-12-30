@@ -5,6 +5,43 @@ import Testing
 @Suite("Vault 原位解锁判据与三通道通知测试")
 struct VaultTests {
 
+    private var tradingPage: VaultPageEvidence {
+        var page = VaultPageEvidence()
+        for title in ["持仓", "资金", "成交"] {
+            page.observe(role: "AXButton", subrole: nil, text: title)
+        }
+        return page
+    }
+
+    @Test("空容器、标题栏、确认提示和内联错误均不能触发原位成功")
+    func rejectEmptyAndErrorPages() throws {
+        var tracker = VaultUnlockPollTracker(preset: true)
+        func poll(_ page: VaultPageEvidence) throws -> VaultPollOutcome {
+            let probe = VaultWindowProbe(childCount: 165, matchedLabels: [], hasSecureField: false,
+                                         hasSubmitButton: false, page: page)
+            return try tracker.record(containsOriginalWindow: true, otherWindowsAllStandard: true,
+                                      hasAnyWindow: true, originalWindowProbe: probe)
+        }
+        var blank = VaultPageEvidence()
+        blank.observe(role: "AXGroup", subrole: nil, text: nil)
+        blank.observe(role: "AXButton", subrole: "AXCloseButton", text: "关闭")
+        blank.observe(role: "AXButton", subrole: nil, text: "确定")
+        blank.observe(role: "AXButton", subrole: nil, text: "取消")
+        blank.observe(role: "AXButton", subrole: nil, text: "重试")
+        blank.observe(role: "AXCell", subrole: nil, text: nil)
+        for _ in 0..<4 { #expect(try poll(tradingPage) == .pending) }
+        for _ in 0..<8 { #expect(try poll(blank) == .pending) }
+        #expect(tracker.inPlaceClearedCount == 0)
+        for warning in ["交易密码错误", "解锁失败", "会话异常", "Invalid password"] {
+            var page = tradingPage
+            page.observe(role: "AXStaticText", subrole: nil, text: warning)
+            #expect(throws: Failure.self) { _ = try poll(page) }
+        }
+        var alert = tradingPage
+        alert.observe(role: "AXGroup", subrole: "AXApplicationAlert", text: nil)
+        #expect(throws: Failure.self) { _ = try poll(alert) }
+    }
+
     // MARK: - 1. 原位切页解锁与密码错误保护
 
     @Test("原位切页解锁成功：原窗口保留、解锁特征全部消失且稳定 5 轮后判成功")
@@ -14,7 +51,7 @@ struct VaultTests {
             childCount: 165,
             matchedLabels: [],
             hasSecureField: false,
-            hasSubmitButton: false
+            hasSubmitButton: false, page: tradingPage
         )
         #expect(unlockedTradingPage.unlockFeaturesCleared)
 
@@ -43,15 +80,15 @@ struct VaultTests {
         var tracker = VaultUnlockPollTracker(preset: true)
         let wrongPasswordProbes: [VaultWindowProbe] = [
             // 完整解锁框仍在
-            VaultWindowProbe(childCount: 18, matchedLabels: ["锁定账户：", "交易密码："], hasSecureField: true, hasSubmitButton: true),
+            VaultWindowProbe(childCount: 18, matchedLabels: ["锁定账户：", "交易密码："], hasSecureField: true, hasSubmitButton: true, page: tradingPage),
             // 仅残留安全输入框
-            VaultWindowProbe(childCount: 30, matchedLabels: [], hasSecureField: true, hasSubmitButton: false),
+            VaultWindowProbe(childCount: 30, matchedLabels: [], hasSecureField: true, hasSubmitButton: false, page: tradingPage),
             // 仅残留一个标签
-            VaultWindowProbe(childCount: 30, matchedLabels: ["交易密码："], hasSecureField: false, hasSubmitButton: false),
+            VaultWindowProbe(childCount: 30, matchedLabels: ["交易密码："], hasSecureField: false, hasSubmitButton: false, page: tradingPage),
             // 仅残留解锁按钮
-            VaultWindowProbe(childCount: 30, matchedLabels: [], hasSecureField: false, hasSubmitButton: true),
+            VaultWindowProbe(childCount: 30, matchedLabels: [], hasSecureField: false, hasSubmitButton: true, page: tradingPage),
             // 控件树异常为空（瞬时空白）
-            VaultWindowProbe(childCount: 0, matchedLabels: [], hasSecureField: false, hasSubmitButton: false),
+            VaultWindowProbe(childCount: 0, matchedLabels: [], hasSecureField: false, hasSubmitButton: false, page: tradingPage),
         ]
 
         for probe in wrongPasswordProbes {
@@ -72,7 +109,7 @@ struct VaultTests {
     @Test("解锁期间出现额外对话框或内嵌弹窗时立即报错拦截")
     func extraDialogOrNestedSheetThrowsImmediately() {
         var tracker = VaultUnlockPollTracker(preset: true)
-        let clearedProbe = VaultWindowProbe(childCount: 165, matchedLabels: [], hasSecureField: false, hasSubmitButton: false)
+        let clearedProbe = VaultWindowProbe(childCount: 165, matchedLabels: [], hasSecureField: false, hasSubmitButton: false, page: tradingPage)
 
         #expect(throws: Failure.self) {
             _ = try tracker.record(
@@ -103,8 +140,8 @@ struct VaultTests {
     @Test("原位解锁稳定性中断后清零计数，必须重新连续稳定 5 轮")
     func inPlaceStabilityResetsWhenUnlockFeatureReappears() throws {
         var tracker = VaultUnlockPollTracker(preset: true)
-        let cleared = VaultWindowProbe(childCount: 165, matchedLabels: [], hasSecureField: false, hasSubmitButton: false)
-        let stillLocked = VaultWindowProbe(childCount: 14, matchedLabels: ["交易密码："], hasSecureField: true, hasSubmitButton: true)
+        let cleared = VaultWindowProbe(childCount: 165, matchedLabels: [], hasSecureField: false, hasSubmitButton: false, page: tradingPage)
+        let stillLocked = VaultWindowProbe(childCount: 14, matchedLabels: ["交易密码："], hasSecureField: true, hasSubmitButton: true, page: tradingPage)
 
         for _ in 0..<4 {
             let outcome = try tracker.record(
@@ -296,6 +333,25 @@ struct VaultTests {
     }
 
     // MARK: - 4. 选 App 自动生成条目 ID
+
+    @Test("选取应用读取真实 Bundle 元数据，不启动应用且保留用户自定义 ID")
+    func pickApplicationMetadata() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("Demo.app")
+        try FileManager.default.createDirectory(at: url.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+        let info = ["CFBundleIdentifier": "org.example.Demo", "CFBundleDisplayName": "示例应用", "CFBundlePackageType": "APPL"]
+        try PropertyListEncoder().encode(info).write(to: url.appendingPathComponent("Contents/Info.plist"))
+        var entry = VaultIdentity(id: "", name: "", bundleId: "", appPath: "")
+        entry.applyApplication(url)
+        #expect(entry.name == "示例应用")
+        #expect(entry.id == "demo")
+        #expect(entry.bundleId == "org.example.Demo")
+        #expect(entry.appPath == url.path)
+        entry.id = "custom"
+        entry.applyApplication(url)
+        #expect(entry.id == "custom")
+    }
 
     @Test("选择应用自动生成的默认条目 ID 始终满足小写校验规则")
     func suggestedIDProducesValidLowercaseIdentifiers() throws {
