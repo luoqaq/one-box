@@ -1,114 +1,722 @@
 import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
 import ToolLauncherUI
 import Security
 
+// MARK: - 凭据管理主视图
+
 struct VaultTab: View {
-    @State private var entries = [VaultEntry]()
-    @State private var selected = "eastmoney"
+    @State private var entries: [VaultEntry]
+    @State private var selected: String
     @State private var adding = false
     @State private var deleting = false
-    @State private var feedback = ""
+    @State private var editingPassword: Bool
+    @State private var feedback: VaultFeedback?
     @State private var sending = false
+
     private let store = VaultStore.live
+    private let previewEntries: [VaultEntry]?
+
+    init(
+        previewEntries: [VaultEntry]? = nil,
+        previewSelected: String? = nil,
+        previewExpandPassword: Bool = false
+    ) {
+        self.previewEntries = previewEntries
+        _entries = State(initialValue: previewEntries ?? [])
+        _selected = State(initialValue: previewSelected ?? previewEntries?.first?.id ?? "eastmoney")
+        _editingPassword = State(initialValue: previewExpandPassword)
+    }
+
+    private var selectedEntry: VaultEntry? {
+        entries.first(where: { $0.id == selected }) ?? entries.first
+    }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack {
-                    Text("凭据管理").font(.system(size: 15, weight: .semibold))
-                    Spacer()
-                    Button("刷新") { reload() }
-                    Button("新增应用") { adding = true }.buttonStyle(.borderedProminent)
-                }
-                Text("密码仅存本机登录钥匙串。每次取用都会通知本人，失败一次即停用。切换账号前请停用。")
-                    .foregroundColor(OB.ink2).fixedSize(horizontal: false, vertical: true)
-                ForEach(entries) { entry in
-                    Button {
-                        selected = entry.id
-                        feedback = ""
-                    } label: {
-                        HStack {
-                            Image(systemName: selected == entry.id ? "checkmark.circle.fill" : "key")
-                                .foregroundStyle(selected == entry.id ? Color.accentColor : OB.ink3)
-                            Text(entry.identity.name).fontWeight(.medium).lineLimit(1)
-                            Text(entry.id).foregroundColor(OB.ink3).lineLimit(1)
-                            Spacer()
-                            OBBadge(text: entry.fused ? "已熔断" : entry.enabled ? "已启用" : entry.configured ? "已停用" : "未录入",
-                                    tone: entry.fused ? .warn : entry.enabled ? .good : .neutral)
-                        }
-                        .padding(12)
-                        .background(selected == entry.id ? Color.accentColor.opacity(0.11) : OB.cardSurface,
-                                    in: RoundedRectangle(cornerRadius: 10))
-                    }.buttonStyle(.plain)
-                }
-                if !feedback.isEmpty { Text(feedback).foregroundColor(OB.ink2) }
-                if let entry = entries.first(where: { $0.id == selected }) {
-                    detail(entry).id(entry.id)
+        GeometryReader { geo in
+            let width = geo.size.width
+            let isWide = width >= 820
+            let isNarrow = width < 540
+
+            ZStack {
+                VaultStyle.canvas.ignoresSafeArea()
+
+                if isWide {
+                    wideLayout
+                } else {
+                    compactLayout(isNarrow: isNarrow)
                 }
             }
-            .font(.system(size: 12))
-            .padding(.horizontal, 24).padding(.vertical, 18)
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .onAppear { reload() }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in reload() }
+        .onAppear {
+            if previewEntries == nil { reload() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if previewEntries == nil { reload() }
+        }
         .sheet(isPresented: $adding) {
             NewVaultEntry { identity in
                 try store.add(identity)
                 selected = identity.id
+                editingPassword = false
                 adding = false
                 reload()
+                feedback = VaultFeedback(message: "已新增「\(identity.name)」，请录入密码后启用", tone: .success)
             }
         }
     }
 
-    private func detail(_ entry: VaultEntry) -> some View {
-        let identity = entry.identity
-        return VStack(alignment: .leading, spacing: 12) {
-            Text(identity.name).font(.headline)
-            Text(identity.bundleId + " · " + identity.appPath).foregroundColor(OB.ink2).textSelection(.enabled)
-            Text(([identity.windowRule.subrole] + identity.windowRule.labels + ["安全输入框", identity.windowRule.button])
-                .joined(separator: "  ·  ")).foregroundColor(OB.ink3)
-            if entry.fused { Text("请核对账号、密码和应用提示后再恢复。").foregroundColor(.orange) }
-            VaultPassword { bytes in
-                perform("已保存并启用，未触发解锁") { try store.put(identity, bytes: bytes) }
-            }
-            HStack {
-                Button(entry.enabled ? "停用" : entry.fused ? "解除熔断并启用" : "启用") {
-                    perform("状态已更新") {
-                        try store.update(identity) { current in
-                            try ensure(current.configured && current.enabled == entry.enabled && current.fused == entry.fused, "状态变化，请刷新")
-                            current.enabled.toggle()
-                            current.fused = false
-                            current.record(current.enabled ? "手动启用" : "手动停用", notify: false)
-                        }
-                    }
-                }.disabled(!entry.configured)
-                Spacer()
-                Button("彻底删除凭据", role: .destructive) { deleting = true }
-                    .alert("删除「\(identity.name)」的凭据？", isPresented: $deleting) {
-                        Button("取消", role: .cancel) {}
-                        Button("删除", role: .destructive) {
-                            perform("凭据已删除") {
-                                try store.delete(identity)
-                                selected = "eastmoney"
+    // MARK: 响应式布局
+
+    private var wideLayout: some View {
+        VStack(spacing: 0) {
+            headerBar(isNarrow: false)
+                .padding(.horizontal, 24)
+                .padding(.top, 18)
+                .padding(.bottom, 14)
+
+            HStack(alignment: .top, spacing: 0) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("受管应用")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(OB.ink3)
+                            .padding(.horizontal, 4)
+                            .padding(.bottom, 2)
+
+                        ForEach(entries) { entry in
+                            VaultAppListRow(
+                                entry: entry,
+                                isSelected: selectedEntry?.id == entry.id,
+                                compact: false
+                            ) {
+                                selectEntry(entry.id)
                             }
                         }
-                    } message: { Text("同时清除本地记录。内置应用保留空白模板，有待补提醒的自定义条目请在补投后再次删除。") }
+                    }
+                    .padding(.leading, 24)
+                    .padding(.trailing, 10)
+                    .padding(.top, 2)
+                    .padding(.bottom, 20)
+                }
+                .frame(width: 270)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if let feedback {
+                            VaultFeedbackBanner(feedback: feedback) { self.feedback = nil }
+                        }
+                        if let entry = selectedEntry {
+                            detailColumn(entry, isNarrow: false).id(entry.id)
+                        } else {
+                            emptyState
+                        }
+                    }
+                    .frame(maxWidth: 660, alignment: .leading)
+                    .padding(.leading, 10)
+                    .padding(.trailing, 24)
+                    .padding(.top, 2)
+                    .padding(.bottom, 24)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            HStack {
-                Button("测试飞书提醒") { notify(entry.id, test: true) }
-                Button("补投提醒（\(entry.pending.count)）") { notify(entry.id, test: false) }
-                    .disabled(entry.pending.isEmpty)
-                if sending { ProgressView().controlSize(.small) }
-            }.disabled(sending)
-            DisclosureGroup("使用日志（\(entry.log.count)）") {
-                ForEach(entry.log.indices.reversed(), id: \.self) { i in
-                    Text(entry.log[i]).frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 3)
+        }
+    }
+
+    private func compactLayout(isNarrow: Bool) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                headerBar(isNarrow: isNarrow)
+
+                if !entries.isEmpty {
+                    compactAppList(isNarrow: isNarrow)
+                }
+
+                if let feedback {
+                    VaultFeedbackBanner(feedback: feedback) { self.feedback = nil }
+                }
+
+                if let entry = selectedEntry {
+                    detailColumn(entry, isNarrow: isNarrow).id(entry.id)
+                } else {
+                    emptyState
+                }
+            }
+            .padding(.horizontal, isNarrow ? 16 : 22)
+            .padding(.vertical, 18)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder
+    private func compactAppList(isNarrow: Bool) -> some View {
+        if entries.count == 1 || isNarrow {
+            VStack(spacing: 8) {
+                ForEach(entries) { entry in
+                    VaultAppListRow(
+                        entry: entry,
+                        isSelected: selectedEntry?.id == entry.id,
+                        compact: true
+                    ) {
+                        selectEntry(entry.id)
+                    }
+                }
+            }
+        } else {
+            LazyVGrid(
+                columns: [
+                    GridItem(.flexible(), spacing: 10),
+                    GridItem(.flexible(), spacing: 10)
+                ],
+                spacing: 10
+            ) {
+                ForEach(entries) { entry in
+                    VaultAppListRow(
+                        entry: entry,
+                        isSelected: selectedEntry?.id == entry.id,
+                        compact: true
+                    ) {
+                        selectEntry(entry.id)
+                    }
                 }
             }
         }
-        .padding(16).background(OB.cardSurface, in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    // MARK: 顶部紧凑页头
+
+    private func headerBar(isNarrow: Bool) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("凭据管理")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(OB.ink)
+                Text("本机登录钥匙串加密 · 每次取用实时飞书通知 · 失败自动熔断")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(OB.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: 6) {
+                VaultToolbarIconButton(systemName: "arrow.clockwise", help: "刷新凭据列表") {
+                    reload(showFeedback: true)
+                }
+
+                VaultToolbarButton(title: isNarrow ? "新增" : "新增应用", systemName: "plus") {
+                    adding = true
+                }
+            }
+            .fixedSize(horizontal: true, vertical: false)
+        }
+    }
+
+    // MARK: 详情区（三张主次分明卡片 + 底部弱化危险操作）
+
+    private func detailColumn(_ entry: VaultEntry, isNarrow: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            statusHeaderCard(entry, isNarrow: isNarrow)
+            credentialCard(entry, isNarrow: isNarrow)
+            operationsCard(entry, isNarrow: isNarrow)
+            footerDangerRow(entry)
+        }
+    }
+
+    // MARK: 1) 状态头卡片
+
+    private func statusHeaderCard(_ entry: VaultEntry, isNarrow: Bool) -> some View {
+        let identity = entry.identity
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 14) {
+                VaultAppIcon(appPath: identity.appPath, size: 40)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Text(identity.name)
+                            .font(.system(size: 15.5, weight: .semibold))
+                            .foregroundColor(OB.ink)
+                            .lineLimit(1)
+                        VaultStatusPill(entry: entry)
+                    }
+
+                    Text(statusSummary(for: entry))
+                        .font(.system(size: 12))
+                        .foregroundColor(OB.ink2)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                statusActionControl(entry, isNarrow: isNarrow)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+
+            if entry.fused {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 13))
+                        .foregroundColor(OB.orange)
+                        .padding(.top, 1)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("自动取用已熔断")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(OB.ink)
+                        Text("请先核对账号、密码与解锁弹窗提示，确认无误后再恢复启用。")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(OB.ink2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(VaultStyle.amberSoft)
+                )
+                .overlay(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(OB.orange)
+                        .frame(width: 3)
+                        .padding(.vertical, 8)
+                        .padding(.leading, 4)
+                }
+            }
+        }
+        .padding(16)
+        .vaultCard()
+    }
+
+    @ViewBuilder
+    private func statusActionControl(_ entry: VaultEntry, isNarrow: Bool) -> some View {
+        let identity = entry.identity
+        if entry.fused {
+            Button {
+                toggleEnabled(entry)
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.counterclockwise")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text(isNarrow ? "解除熔断" : "解除熔断并启用")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .foregroundColor(VaultStyle.amberButtonFg)
+                .padding(.horizontal, 12)
+                .frame(height: 30)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(VaultStyle.amberButtonBg)
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(!entry.configured)
+        } else {
+            HStack(spacing: 8) {
+                if !isNarrow {
+                    Text(entry.configured ? (entry.enabled ? "自动取用已开" : "已暂停") : "未就绪")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(OB.ink3)
+                }
+                OBToggle(isOn: entry.enabled) {
+                    guard entry.configured else { return }
+                    toggleEnabled(entry)
+                }
+                .disabled(!entry.configured)
+                .opacity(entry.configured ? 1 : 0.42)
+                .help(entry.configured ? (entry.enabled ? "点击停用自动取用" : "点击启用自动取用") : "请先在下方录入密码")
+            }
+            .accessibilityLabel("\(identity.name) 自动取用开关")
+        }
+    }
+
+    private func statusSummary(for entry: VaultEntry) -> String {
+        if entry.fused { return "上次取用触发保护机制，已暂停自动填入" }
+        if entry.enabled { return "仅在核验目标窗口通过后按需取用，不暴露明文" }
+        if entry.configured { return "已停用自动取用，切换账号或维护期间可保持关闭" }
+        return "尚未录入密码，保存后自动启用并写入本机钥匙串"
+    }
+
+    // MARK: 2) 密码与凭据卡片
+
+    private func credentialCard(_ entry: VaultEntry, isNarrow: Bool) -> some View {
+        let identity = entry.identity
+        let showEditor = !entry.configured || editingPassword
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline) {
+                HStack(spacing: 6) {
+                    Image(systemName: "key.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(OB.ink3)
+                    Text("钥匙串凭据")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(OB.ink2)
+                }
+                Spacer(minLength: 8)
+                Text("login.keychain · 写入即清零内存")
+                    .font(.system(size: 11))
+                    .foregroundColor(OB.ink3)
+                    .lineLimit(1)
+            }
+
+            if showEditor {
+                VaultPassword(
+                    isUpdating: entry.configured,
+                    isNarrow: isNarrow,
+                    onCancel: entry.configured ? {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            editingPassword = false
+                        }
+                    } : nil
+                ) { bytes in
+                    perform("已保存并启用，未触发解锁") {
+                        try store.put(identity, bytes: bytes)
+                        editingPassword = false
+                    }
+                }
+            } else {
+                HStack(alignment: .center, spacing: 12) {
+                    Image(systemName: "lock.shield.fill")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundColor(OB.green)
+                        .frame(width: 34, height: 34)
+                        .background(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(OB.greenSoft)
+                        )
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("已加密保存在本机钥匙串")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(OB.ink)
+                        Text("密码仅在校验通过的瞬间读取，不保留明文缓存")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(OB.ink3)
+                            .lineLimit(2)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    OBButton(title: "更换密码", style: .secondary) {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            editingPassword = true
+                        }
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+                .padding(.vertical, 2)
+            }
+        }
+        .padding(16)
+        .vaultCard()
+    }
+
+    // MARK: 3) 通知、日志与安全匹配规则卡片
+
+    private func operationsCard(_ entry: VaultEntry, isNarrow: Bool) -> some View {
+        let identity = entry.identity
+        return VStack(spacing: 0) {
+            // 行 1：飞书提醒与补投
+            HStack(alignment: .center, spacing: 12) {
+                Image(systemName: entry.pending.isEmpty ? "bell.badge" : "bell.badge.fill")
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundColor(entry.pending.isEmpty ? OB.ink2 : OB.orange)
+                    .frame(width: 28, height: 28)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(entry.pending.isEmpty ? OB.surfaceSubtle : VaultStyle.amberSoft)
+                    )
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("飞书取用提醒")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundColor(OB.ink)
+                    Text(entry.pending.isEmpty
+                         ? "每次取用实时推送给本人"
+                         : "当前有 \(entry.pending.count) 条提醒待补投")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(entry.pending.isEmpty ? OB.ink3 : OB.orange)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                HStack(spacing: 6) {
+                    if sending {
+                        ProgressView()
+                            .controlSize(.small)
+                            .padding(.trailing, 2)
+                    }
+                    if !entry.pending.isEmpty {
+                        VaultCompactActionButton(
+                            title: "补投（\(entry.pending.count)）",
+                            tint: OB.orange,
+                            fill: VaultStyle.amberSoft
+                        ) {
+                            notify(entry.id, test: false)
+                        }
+                    }
+                    VaultCompactActionButton(
+                        title: isNarrow ? "测试" : "测试飞书提醒",
+                        tint: OB.ink,
+                        fill: OB.btnFill
+                    ) {
+                        notify(entry.id, test: true)
+                    }
+                }
+                .disabled(sending)
+                .opacity(sending ? 0.6 : 1)
+                .fixedSize(horizontal: true, vertical: false)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 13)
+
+            insetDivider
+
+            // 行 2：使用日志（默认折叠）
+            DisclosureGroup {
+                logListContent(entry)
+                    .padding(.top, 10)
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(OB.ink2)
+                        .frame(width: 28, height: 28)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(OB.surfaceSubtle)
+                        )
+                    Text("使用日志")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundColor(OB.ink)
+                    VaultCountBadge(count: entry.log.count)
+                    Spacer(minLength: 8)
+                    if let last = entry.log.last, let parsed = VaultLogLine.parse(last, appName: identity.name).timestamp {
+                        Text("最近 \(parsed)")
+                            .font(.system(size: 11))
+                            .monospacedDigit()
+                            .foregroundColor(OB.ink3)
+                            .lineLimit(1)
+                    }
+                }
+            }
+            .disclosureGroupStyle(VaultDisclosureStyle())
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+
+            insetDivider
+
+            // 行 3：安全匹配规则（默认折叠，首屏去技术噪音）
+            DisclosureGroup {
+                securityRuleDetails(identity)
+                    .padding(.top, 10)
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "checkmark.shield")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(OB.ink2)
+                        .frame(width: 28, height: 28)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(OB.surfaceSubtle)
+                        )
+                    Text("安全匹配规则")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundColor(OB.ink)
+                    Spacer(minLength: 8)
+                    Text(identity.codeSignRequirement != nil ? "含代码签名校验" : "路径与窗口校验")
+                        .font(.system(size: 11))
+                        .foregroundColor(OB.ink3)
+                        .lineLimit(1)
+                }
+            }
+            .disclosureGroupStyle(VaultDisclosureStyle())
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+        }
+        .vaultCard()
+    }
+
+    @ViewBuilder
+    private func logListContent(_ entry: VaultEntry) -> some View {
+        if entry.log.isEmpty {
+            Text("暂无取用或状态变更记录")
+                .font(.system(size: 11.5))
+                .foregroundColor(OB.ink3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 6)
+                .padding(.leading, 38)
+        } else {
+            let items = entry.log.reversed().map { VaultLogLine.parse($0, appName: entry.identity.name) }
+            let listBody = VStack(alignment: .leading, spacing: 6) {
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Circle()
+                            .fill(item.dotColor)
+                            .frame(width: 5.5, height: 5.5)
+                            .offset(y: -1)
+                        if let ts = item.timestamp {
+                            Text(ts)
+                                .font(.system(size: 11, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundColor(OB.ink3)
+                                .frame(minWidth: 78, alignment: .leading)
+                        }
+                        Text(item.body)
+                            .font(.system(size: 11.5))
+                            .foregroundColor(OB.ink2)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.vertical, 3)
+                }
+            }
+            .padding(10)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(VaultStyle.recessedSurface)
+            )
+            .padding(.leading, 38)
+
+            if items.count > 6 {
+                ScrollView { listBody }
+                    .frame(maxHeight: 176)
+            } else {
+                listBody
+            }
+        }
+    }
+
+    private func securityRuleDetails(_ identity: VaultIdentity) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ruleRow(label: "条目 ID", value: identity.id, monospace: true)
+            ruleRow(label: "Bundle ID", value: identity.bundleId, monospace: true)
+            ruleRow(label: "应用路径", value: identity.appPath, monospace: true)
+
+            HStack(alignment: .top, spacing: 10) {
+                Text("窗口特征")
+                    .font(.system(size: 11))
+                    .foregroundColor(OB.ink3)
+                    .frame(width: 64, alignment: .leading)
+                    .padding(.top, 2)
+
+                VaultFlowTags(tags: [identity.windowRule.subrole]
+                              + identity.windowRule.labels
+                              + ["安全输入框", "按钮：\(identity.windowRule.button)"])
+            }
+
+            ruleRow(
+                label: "签名校验",
+                value: identity.codeSignRequirement ?? "未单独限定，仅核对路径与 Bundle ID",
+                monospace: identity.codeSignRequirement != nil
+            )
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(VaultStyle.recessedSurface)
+        )
+        .padding(.leading, 38)
+    }
+
+    private func ruleRow(label: String, value: String, monospace: Bool) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(label)
+                .font(.system(size: 11))
+                .foregroundColor(OB.ink3)
+                .frame(width: 64, alignment: .leading)
+            Text(value)
+                .font(monospace ? .system(size: 11, design: .monospaced) : .system(size: 11.5))
+                .foregroundColor(OB.ink2)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var insetDivider: some View {
+        Rectangle()
+            .fill(OB.hairline)
+            .frame(height: 0.5)
+            .padding(.leading, 54)
+            .padding(.trailing, 16)
+    }
+
+    // MARK: 4) 底部弱化危险操作区
+
+    private func footerDangerRow(_ entry: VaultEntry) -> some View {
+        let identity = entry.identity
+        return HStack(alignment: .center, spacing: 12) {
+            Text("切换账号前请先停用，避免误用旧凭据。")
+                .font(.system(size: 11))
+                .foregroundColor(OB.ink3)
+                .lineLimit(2)
+
+            Spacer(minLength: 8)
+
+            VaultSubtleDangerButton(title: "彻底删除凭据") {
+                deleting = true
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .alert("删除「\(identity.name)」的凭据？", isPresented: $deleting) {
+                Button("取消", role: .cancel) {}
+                Button("删除", role: .destructive) {
+                    perform("凭据已删除") {
+                        try store.delete(identity)
+                        editingPassword = false
+                        selected = "eastmoney"
+                    }
+                }
+            } message: {
+                Text("同时清除本地记录。内置应用保留空白模板，有待补提醒的自定义条目请在补投后再次删除。")
+            }
+        }
+        .padding(.horizontal, 4)
+        .padding(.top, 2)
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "key.fill")
+                .font(.system(size: 22))
+                .foregroundColor(OB.ink3)
+            Text("暂无受管应用")
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundColor(OB.ink)
+            Text("点击右上角「新增应用」添加需要本机钥匙串保护的目标应用。")
+                .font(.system(size: 12))
+                .foregroundColor(OB.ink2)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 42)
+        .padding(.horizontal, 20)
+        .vaultCard()
+    }
+
+    // MARK: 操作逻辑（完整保留底层存储与并发校验）
+
+    private func selectEntry(_ id: String) {
+        guard selected != id else { return }
+        selected = id
+        editingPassword = false
+        feedback = nil
+    }
+
+    private func toggleEnabled(_ entry: VaultEntry) {
+        let identity = entry.identity
+        perform(entry.enabled ? "已停用自动取用" : (entry.fused ? "已解除熔断并启用" : "已启用自动取用")) {
+            try store.update(identity) { current in
+                try ensure(
+                    current.configured && current.enabled == entry.enabled && current.fused == entry.fused,
+                    "状态变化，请刷新"
+                )
+                current.enabled.toggle()
+                current.fused = false
+                current.record(current.enabled ? "手动启用" : "手动停用", notify: false)
+            }
+        }
     }
 
     private func notify(_ id: String, test: Bool) {
@@ -117,7 +725,13 @@ struct VaultTab: View {
             let success = await Task.detached { try? VaultStore.live.notify(id, test: test) }.value
             sending = false
             reload()
-            feedback = success == true ? "提醒已发送" : success == false ? "通知待补投" : "通知操作失败，请刷新"
+            if success == true {
+                feedback = VaultFeedback(message: "飞书提醒已发送", tone: .success)
+            } else if success == false {
+                feedback = VaultFeedback(message: "飞书通知暂未送达，已记入待补投队列", tone: .warn)
+            } else {
+                feedback = VaultFeedback(message: "通知操作失败，请刷新后重试", tone: .warn)
+            }
         }
     }
 
@@ -125,54 +739,791 @@ struct VaultTab: View {
         do {
             try action()
             reload()
-            feedback = message
-        } catch { feedback = reason(error) }
+            feedback = VaultFeedback(message: message, tone: .success)
+        } catch {
+            feedback = VaultFeedback(message: reason(error), tone: .warn)
+        }
     }
 
-    private func reload() {
+    private func reload(showFeedback: Bool = false) {
         do {
             entries = try store.locked { $0 }
-            if !entries.contains(where: { $0.id == selected }) { selected = "eastmoney" }
-            feedback = ""
-        } catch { feedback = reason(error) }
+            if !entries.contains(where: { $0.id == selected }) {
+                selected = entries.first?.id ?? "eastmoney"
+            }
+            if showFeedback {
+                feedback = VaultFeedback(message: "已刷新最新状态", tone: .success)
+            } else {
+                feedback = nil
+            }
+        } catch {
+            feedback = VaultFeedback(message: reason(error), tone: .warn)
+        }
+    }
+}
+
+// MARK: - 视觉令牌（严格对齐 OB 深浅色体系，拒绝实线描边堆砌）
+
+private enum VaultStyle {
+    private static func dynamic(light: NSColor, dark: NSColor) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
+        })
+    }
+
+    private static func hex(_ value: UInt32, alpha: CGFloat = 1) -> NSColor {
+        NSColor(
+            srgbRed: CGFloat((value >> 16) & 0xFF) / 255,
+            green: CGFloat((value >> 8) & 0xFF) / 255,
+            blue: CGFloat(value & 0xFF) / 255,
+            alpha: alpha
+        )
+    }
+
+    private static func rgba(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat) -> NSColor {
+        NSColor(srgbRed: r / 255, green: g / 255, blue: b / 255, alpha: a)
+    }
+
+    /// 画布底色：比卡片略暗/略沉，让浅色与深色都能靠明度差自然浮起。
+    static let canvas = dynamic(light: hex(0xF5F6F8, alpha: 0.72), dark: hex(0x16171C, alpha: 0.60))
+    /// 主卡片底面。
+    static let card = dynamic(light: NSColor.white.withAlphaComponent(0.96), dark: hex(0x23252C, alpha: 0.92))
+    /// 未选中列表卡片底面。
+    static let cardSubtle = dynamic(light: NSColor.white.withAlphaComponent(0.64), dark: hex(0x1E2027, alpha: 0.72))
+    /// 选中列表卡片底面。
+    static let cardSelected = dynamic(light: NSColor.white, dark: hex(0x2A2D36, alpha: 0.96))
+    /// 深色模式极微弱高光边，浅色几乎不可见（浅色由弥散阴影表达浮起）。
+    static let cardRim = dynamic(light: rgba(15, 23, 42, 0.035), dark: rgba(255, 255, 255, 0.065))
+    /// 柔和弥散阴影。
+    static let cardShadow = dynamic(light: rgba(15, 23, 42, 0.055), dark: rgba(0, 0, 0, 0.28))
+    static let cardAmbientShadow = dynamic(light: rgba(15, 23, 42, 0.025), dark: rgba(0, 0, 0, 0.14))
+
+    /// 卡片内凹底面（输入框、日志区、规则详情区）。
+    static let recessedSurface = dynamic(light: hex(0xF2F3F6, alpha: 0.90), dark: hex(0x17191F, alpha: 0.90))
+    static let inputFocusedSurface = dynamic(light: NSColor.white, dark: hex(0x1C1E26, alpha: 0.98))
+    static let inputFocusRing = dynamic(light: rgba(24, 24, 27, 0.30), dark: rgba(250, 204, 21, 0.55))
+    static let inputFocusGlow = dynamic(light: rgba(24, 24, 27, 0.08), dark: rgba(250, 204, 21, 0.14))
+
+    /// 琥珀告警柔底与恢复主按钮。
+    static let amberSoft = dynamic(light: rgba(217, 119, 6, 0.10), dark: rgba(255, 159, 10, 0.15))
+    static let amberButtonBg = dynamic(light: hex(0xD97706), dark: hex(0xF59E0B))
+    static let amberButtonFg = dynamic(light: .white, dark: hex(0x18181B))
+
+    /// 安全输入框占位符动态色（柔和但清晰，不与正文混淆）。
+    static let placeholderNSColor = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? hex(0x71717A)
+            : hex(0x8E8E93)
+    }
+}
+
+private extension View {
+    func vaultCard(cornerRadius: CGFloat = 12) -> some View {
+        self
+            .background(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(VaultStyle.card)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(VaultStyle.cardRim, lineWidth: 0.5)
+            )
+            .shadow(color: VaultStyle.cardShadow, radius: 10, x: 0, y: 3)
+            .shadow(color: VaultStyle.cardAmbientShadow, radius: 1.5, x: 0, y: 0.5)
+    }
+}
+
+// MARK: - 真实应用图标（自动优雅回退）
+
+private struct VaultAppIcon: View {
+    let appPath: String
+    let size: CGFloat
+
+    private var resolvedIcon: NSImage? {
+        guard !appPath.isEmpty, FileManager.default.fileExists(atPath: appPath) else { return nil }
+        let icon = NSWorkspace.shared.icon(forFile: appPath)
+        icon.size = NSSize(width: size * 2, height: size * 2)
+        return icon
+    }
+
+    var body: some View {
+        if let icon = resolvedIcon {
+            Image(nsImage: icon)
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(contentMode: .fit)
+                .frame(width: size, height: size)
+                .shadow(color: Color.black.opacity(0.10), radius: 2, x: 0, y: 1)
+        } else {
+            ZStack {
+                RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [OB.accentSoft, OB.surfaceHover],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                Image(systemName: "key.fill")
+                    .font(.system(size: size * 0.42, weight: .semibold))
+                    .foregroundColor(OB.ink2)
+            }
+            .frame(width: size, height: size)
+        }
+    }
+}
+
+// MARK: - 状态胶囊（柔色底 + 状态圆点 + 文案）
+
+private struct VaultStatusPill: View {
+    let entry: VaultEntry
+
+    private var text: String {
+        if entry.fused { return "已熔断" }
+        if entry.enabled { return "已启用" }
+        if entry.configured { return "已停用" }
+        return "未录入"
+    }
+
+    private var dotColor: Color {
+        if entry.fused { return OB.orange }
+        if entry.enabled { return OB.green }
+        return OB.ink3
+    }
+
+    private var foreground: Color {
+        if entry.fused { return OB.orange }
+        if entry.enabled { return OB.green }
+        return OB.ink2
+    }
+
+    private var background: Color {
+        if entry.fused { return VaultStyle.amberSoft }
+        if entry.enabled { return OB.greenSoft }
+        return OB.surfaceHover
+    }
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 5.5, height: 5.5)
+            Text(text)
+                .font(.system(size: 11, weight: .medium))
+                .lineLimit(1)
+        }
+        .foregroundColor(foreground)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3.5)
+        .background(Capsule().fill(background))
+        .fixedSize(horizontal: true, vertical: false)
+    }
+}
+
+// MARK: - 应用列表项
+
+private struct VaultAppListRow: View {
+    let entry: VaultEntry
+    let isSelected: Bool
+    let compact: Bool
+    let action: () -> Void
+
+    @State private var hovering = false
+
+    private var subtitle: String {
+        if entry.fused { return "等待人工复核" }
+        if !entry.pending.isEmpty { return "\(entry.pending.count) 条提醒待补投" }
+        if entry.enabled { return "钥匙串保护中" }
+        if entry.configured { return "已保存 · 已停用" }
+        return "尚未录入密码"
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 11) {
+                VaultAppIcon(appPath: entry.identity.appPath, size: compact ? 28 : 30)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(entry.identity.name)
+                        .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                        .foregroundColor(OB.ink)
+                        .lineLimit(1)
+                    Text(subtitle)
+                        .font(.system(size: 11))
+                        .foregroundColor(entry.fused || !entry.pending.isEmpty ? OB.orange : OB.ink3)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                VaultStatusPill(entry: entry)
+            }
+            .padding(.leading, isSelected ? 14 : 12)
+            .padding(.trailing, 12)
+            .padding(.vertical, 10)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(isSelected ? VaultStyle.cardSelected : (hovering ? VaultStyle.card : VaultStyle.cardSubtle))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(isSelected ? VaultStyle.cardRim : Color.clear, lineWidth: 0.5)
+            )
+            .overlay(alignment: .leading) {
+                if isSelected {
+                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                        .fill(OB.brandYellow)
+                        .frame(width: 3, height: 20)
+                        .padding(.leading, 4)
+                }
+            }
+            .shadow(color: isSelected ? VaultStyle.cardShadow : .clear, radius: 8, x: 0, y: 2)
+            .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .animation(.easeInOut(duration: 0.14), value: hovering)
+        .animation(.easeInOut(duration: 0.16), value: isSelected)
+    }
+}
+
+// MARK: - 内联操作反馈胶囊
+
+private struct VaultFeedback: Equatable {
+    enum Tone { case success, warn }
+    let message: String
+    let tone: Tone
+}
+
+private struct VaultFeedbackBanner: View {
+    let feedback: VaultFeedback
+    let dismiss: () -> Void
+
+    private var accent: Color {
+        feedback.tone == .success ? OB.green : OB.orange
+    }
+
+    private var bg: Color {
+        feedback.tone == .success ? OB.greenSoft : VaultStyle.amberSoft
+    }
+
+    private var iconName: String {
+        feedback.tone == .success ? "checkmark.circle.fill" : "exclamationmark.circle.fill"
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: iconName)
+                .font(.system(size: 13))
+                .foregroundColor(accent)
+            Text(feedback.message)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(OB.ink)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            Button(action: dismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundColor(OB.ink3)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(bg)
+        )
+    }
+}
+
+// MARK: - 轻量辅助按钮与折叠样式
+
+private struct VaultToolbarIconButton: View {
+    let systemName: String
+    let help: String
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundColor(hovering ? OB.ink : OB.ink2)
+                .frame(width: 28, height: 28)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(hovering ? OB.surfaceHover : Color.clear)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help(help)
+        .animation(.easeInOut(duration: 0.12), value: hovering)
+    }
+}
+
+private struct VaultToolbarButton: View {
+    let title: String
+    let systemName: String
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: systemName)
+                    .font(.system(size: 11, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 12, weight: .medium))
+            }
+            .foregroundColor(OB.ink)
+            .padding(.horizontal, 11)
+            .frame(height: 28)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(hovering ? OB.surfaceActive : OB.btnFill)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .animation(.easeInOut(duration: 0.12), value: hovering)
+    }
+}
+
+private struct VaultCompactActionButton: View {
+    let title: String
+    let tint: Color
+    let fill: Color
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(tint)
+                .padding(.horizontal, 10)
+                .frame(height: 26)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(hovering ? fill.opacity(1.25) : fill)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .animation(.easeInOut(duration: 0.12), value: hovering)
+    }
+}
+
+private struct VaultSubtleDangerButton: View {
+    let title: String
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: "trash")
+                    .font(.system(size: 11, weight: .medium))
+                Text(title)
+                    .font(.system(size: 11.5, weight: .medium))
+            }
+            .foregroundColor(hovering ? OB.red : OB.ink3)
+            .padding(.horizontal, 9)
+            .frame(height: 26)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(hovering ? OB.redSoft : Color.clear)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .animation(.easeInOut(duration: 0.14), value: hovering)
+    }
+}
+
+private struct VaultCountBadge: View {
+    let count: Int
+
+    var body: some View {
+        Text("\(count)")
+            .font(.system(size: 10.5, weight: .semibold))
+            .monospacedDigit()
+            .foregroundColor(OB.ink2)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1.5)
+            .background(Capsule().fill(OB.surfaceHover))
+    }
+}
+
+private struct VaultDisclosureStyle: DisclosureGroupStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    configuration.isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    configuration.label
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(OB.ink3)
+                        .rotationEffect(.degrees(configuration.isExpanded ? 90 : 0))
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if configuration.isExpanded {
+                configuration.content
+            }
+        }
+    }
+}
+
+// MARK: - 规则标签自动换行容器
+
+private struct VaultFlowTags: View {
+    let tags: [String]
+
+    var body: some View {
+        VaultWrapLayout(spacing: 6, lineSpacing: 6) {
+            ForEach(Array(tags.enumerated()), id: \.offset) { _, tag in
+                Text(tag)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(OB.ink2)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(OB.surfaceHover)
+                    )
+                    .textSelection(.enabled)
+            }
+        }
+    }
+}
+
+private struct VaultWrapLayout: Layout {
+    var spacing: CGFloat = 6
+    var lineSpacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > 0 && x + size.width > maxWidth {
+                x = 0
+                y += rowHeight + lineSpacing
+                rowHeight = 0
+            }
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+        return CGSize(width: min(maxWidth, x), height: y + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + lineSpacing
+                rowHeight = 0
+            }
+            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+    }
+}
+
+// MARK: - 日志行解析与本地时间格式化
+
+private struct VaultLogLine {
+    let timestamp: String?
+    let body: String
+    let dotColor: Color
+
+    private static let isoFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    private static let todayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "今天 HH:mm"
+        return f
+    }()
+
+    private static let dateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "MM-dd HH:mm"
+        return f
+    }()
+
+    static func parse(_ raw: String, appName: String) -> VaultLogLine {
+        var tsText: String?
+        var bodyText = raw
+
+        if let space = raw.firstIndex(of: " ") {
+            let token = String(raw[..<space])
+            if let date = isoFormatter.date(from: token) {
+                tsText = Calendar.current.isDateInToday(date)
+                    ? todayFormatter.string(from: date)
+                    : dateFormatter.string(from: date)
+                bodyText = String(raw[raw.index(after: space)...])
+            }
+        }
+
+        let redundantPrefix = appName + " · "
+        if bodyText.hasPrefix(redundantPrefix) {
+            bodyText.removeFirst(redundantPrefix.count)
+        }
+
+        let dot: Color
+        if bodyText.contains("熔断") || bodyText.contains("拦截") || bodyText.contains("失败") || bodyText.contains("中断") {
+            dot = OB.orange
+        } else if bodyText.contains("已关闭") || bodyText.contains("已保存") || bodyText.contains("手动启用") || bodyText.contains("未取用") {
+            dot = OB.green
+        } else {
+            dot = OB.ink3
+        }
+
+        return VaultLogLine(timestamp: tsText, body: bodyText, dotColor: dot)
+    }
+}
+
+// MARK: - 现代原生安全密码输入框（严格保持 NSSecureTextField + resetBytes 内存清零）
+
+private final class VaultNSSecureTextField: NSSecureTextField {
+    var onFocusChange: ((Bool) -> Void)?
+
+    override func becomeFirstResponder() -> Bool {
+        let ok = super.becomeFirstResponder()
+        if ok { onFocusChange?(true) }
+        return ok
     }
 }
 
 private struct SecureInput: NSViewRepresentable {
-    let field: NSSecureTextField
+    let field: VaultNSSecureTextField
     let title: String
-    func makeNSView(context: Context) -> NSSecureTextField {
-        field.placeholderString = title
+    @Binding var isFocused: Bool
+    var onSubmit: (() -> Void)?
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(isFocused: $isFocused, onSubmit: onSubmit)
+    }
+
+    func makeNSView(context: Context) -> VaultNSSecureTextField {
+        field.isBordered = false
+        field.isBezeled = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.font = NSFont.systemFont(ofSize: 13)
+        field.textColor = NSColor.labelColor
+        field.usesSingleLineMode = true
+        field.maximumNumberOfLines = 1
+        field.lineBreakMode = .byTruncatingTail
+        field.cell?.isScrollable = true
+        field.placeholderAttributedString = NSAttributedString(
+            string: title,
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 13),
+                .foregroundColor: VaultStyle.placeholderNSColor
+            ]
+        )
         field.setAccessibilityLabel(title)
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        field.delegate = context.coordinator
+        field.onFocusChange = { focused in
+            DispatchQueue.main.async {
+                context.coordinator.isFocused.wrappedValue = focused
+            }
+        }
         return field
     }
-    func updateNSView(_ view: NSSecureTextField, context: Context) {}
+
+    func updateNSView(_ view: VaultNSSecureTextField, context: Context) {
+        context.coordinator.onSubmit = onSubmit
+    }
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        let isFocused: Binding<Bool>
+        var onSubmit: (() -> Void)?
+
+        init(isFocused: Binding<Bool>, onSubmit: (() -> Void)?) {
+            self.isFocused = isFocused
+            self.onSubmit = onSubmit
+        }
+
+        func controlTextDidBeginEditing(_ obj: Notification) {
+            isFocused.wrappedValue = true
+        }
+
+        func controlTextDidEndEditing(_ obj: Notification) {
+            isFocused.wrappedValue = false
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+                onSubmit?()
+                return true
+            }
+            return false
+        }
+    }
+}
+
+private struct VaultSecureFieldContainer: View {
+    let label: String
+    let placeholder: String
+    let field: VaultNSSecureTextField
+    @Binding var isFocused: Bool
+    var onSubmit: (() -> Void)?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(label)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(OB.ink2)
+
+            HStack(spacing: 9) {
+                Image(systemName: isFocused ? "lock.fill" : "lock")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(isFocused ? OB.ink : OB.ink3)
+                    .frame(width: 14)
+
+                SecureInput(field: field, title: placeholder, isFocused: $isFocused, onSubmit: onSubmit)
+                    .frame(height: 19)
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 36)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(isFocused ? VaultStyle.inputFocusedSurface : VaultStyle.recessedSurface)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(isFocused ? VaultStyle.inputFocusRing : Color.clear, lineWidth: 1.25)
+            )
+            .shadow(color: isFocused ? VaultStyle.inputFocusGlow : .clear, radius: 5, x: 0, y: 1)
+            .animation(.easeInOut(duration: 0.14), value: isFocused)
+        }
+    }
 }
 
 private struct VaultPassword: View {
-    @State private var first = NSSecureTextField()
-    @State private var second = NSSecureTextField()
+    @State private var first = VaultNSSecureTextField()
+    @State private var second = VaultNSSecureTextField()
+    @State private var firstFocused = false
+    @State private var secondFocused = false
     @State private var mismatch = false
+
+    let isUpdating: Bool
+    let isNarrow: Bool
+    let onCancel: (() -> Void)?
     let save: (Data) -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            SecureInput(field: first, title: "新密码")
-            SecureInput(field: second, title: "再次输入密码")
-            if mismatch { Text("请输入两次相同的非空密码").foregroundColor(.orange) }
-            Button("保存或替换并启用") {
-                defer { clear() }
-                var bytes = Data(first.stringValue.utf8)
-                var check = Data(second.stringValue.utf8)
-                defer {
-                    bytes.resetBytes(in: 0..<bytes.count)
-                    check.resetBytes(in: 0..<check.count)
+        VStack(alignment: .leading, spacing: 11) {
+            VaultSecureFieldContainer(
+                label: isUpdating ? "新密码" : "设置密码",
+                placeholder: isUpdating ? "输入新的交易或解锁密码" : "输入交易或解锁密码",
+                field: first,
+                isFocused: $firstFocused
+            ) {
+                second.window?.makeFirstResponder(second)
+            }
+
+            VaultSecureFieldContainer(
+                label: "确认密码",
+                placeholder: "再次输入以确认一致",
+                field: second,
+                isFocused: $secondFocused
+            ) {
+                submit()
+            }
+
+            if mismatch {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundColor(OB.orange)
+                    Text("请输入两次相同的非空密码")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(OB.ink)
                 }
-                mismatch = bytes.isEmpty || bytes != check
-                if !mismatch { save(bytes) }
-            }.buttonStyle(.borderedProminent)
-        }.onDisappear { clear() }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(VaultStyle.amberSoft)
+                )
+            }
+
+            HStack(spacing: 8) {
+                OBButton(
+                    title: isUpdating ? "更新密码" : "保存并启用",
+                    style: .primary,
+                    icon: .check
+                ) {
+                    submit()
+                }
+                .fixedSize(horizontal: true, vertical: false)
+
+                if let onCancel {
+                    OBButton(title: "取消", style: .ghost) {
+                        clear()
+                        mismatch = false
+                        onCancel()
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+
+                Spacer(minLength: 4)
+
+                if !isNarrow {
+                    Text("保存后不会自动触发解锁")
+                        .font(.system(size: 11))
+                        .foregroundColor(OB.ink3)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.top, 2)
+        }
+        .onDisappear { clear() }
+    }
+
+    private func submit() {
+        defer { clear() }
+        var bytes = Data(first.stringValue.utf8)
+        var check = Data(second.stringValue.utf8)
+        defer {
+            bytes.resetBytes(in: 0..<bytes.count)
+            check.resetBytes(in: 0..<check.count)
+        }
+        mismatch = bytes.isEmpty || bytes != check
+        if !mismatch { save(bytes) }
     }
 
     private func clear() {
@@ -180,6 +1531,8 @@ private struct VaultPassword: View {
         second.stringValue = ""
     }
 }
+
+// MARK: - 新增应用 Sheet（双组现代圆角卡片）
 
 private struct NewVaultEntry: View {
     @Environment(\.dismiss) private var dismiss
@@ -190,30 +1543,198 @@ private struct NewVaultEntry: View {
     let add: (VaultIdentity) throws -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("新增应用").font(.headline)
-            Text("只填应用和窗口信息。名称会出现在飞书提醒中，请勿填写账号或密码。").foregroundColor(OB.ink2)
-            Form {
-                TextField("名称", text: $entry.name)
-                TextField("ID", text: $entry.id, prompt: Text("小写字母开头"))
-                TextField("Bundle ID", text: $entry.bundleId)
-                TextField("应用路径", text: $entry.appPath, prompt: Text("/Applications/示例.app"))
-                TextField("签名要求", text: $signature, prompt: Text("可选，留空仅核对路径和 Bundle ID"))
-                TextField("窗口子角色", text: $entry.windowRule.subrole)
-                TextField("必需静态标签", text: $labels, prompt: Text("多个标签用 | 分隔"))
-                TextField("提交按钮", text: $entry.windowRule.button)
+        VStack(spacing: 0) {
+            // 顶部标题栏
+            HStack(alignment: .top, spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(OB.accentSoft)
+                    Image(systemName: "key.viewfinder")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(OB.ink)
+                }
+                .frame(width: 36, height: 36)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("新增受管应用")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(OB.ink)
+                    Text("只填应用与解锁窗口特征。名称会出现在飞书提醒中，请勿填写账号或密码。")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(OB.ink2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
             }
-            Text("窗口必须有唯一可写的安全输入框。").foregroundColor(OB.ink2)
-            if !errorText.isEmpty { Text(errorText).foregroundColor(.orange) }
-            HStack {
+            .padding(.horizontal, 22)
+            .padding(.top, 20)
+            .padding(.bottom, 14)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    // 卡片 1：基本信息
+                    VStack(alignment: .leading, spacing: 12) {
+                        sheetSectionTitle("基本信息", icon: "app.badge")
+
+                        HStack(spacing: 10) {
+                            sheetField(title: "应用名称", placeholder: "如：招商证券", text: $entry.name)
+                            sheetField(title: "条目 ID", placeholder: "小写字母开头", text: $entry.id, monospace: true)
+                        }
+
+                        sheetField(title: "Bundle ID", placeholder: "com.example.app", text: $entry.bundleId, monospace: true)
+
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("应用路径")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(OB.ink2)
+                            HStack(spacing: 8) {
+                                sheetTextBox(placeholder: "/Applications/示例.app", text: $entry.appPath, monospace: true)
+                                OBButton(title: "选择…", style: .secondary) {
+                                    pickApplication()
+                                }
+                                .fixedSize(horizontal: true, vertical: false)
+                            }
+                        }
+
+                        sheetField(
+                            title: "代码签名要求（可选）",
+                            placeholder: "留空则仅核对应用路径与 Bundle ID",
+                            text: $signature,
+                            monospace: true
+                        )
+                    }
+                    .padding(16)
+                    .vaultCard()
+
+                    // 卡片 2：窗口识别规则
+                    VStack(alignment: .leading, spacing: 12) {
+                        sheetSectionTitle("窗口识别规则", icon: "macwindow")
+
+                        HStack(spacing: 10) {
+                            sheetField(title: "窗口子角色", placeholder: "AXDialog", text: $entry.windowRule.subrole, monospace: true)
+                            sheetField(title: "提交按钮名称", placeholder: "解锁", text: $entry.windowRule.button)
+                        }
+
+                        sheetField(
+                            title: "必需静态标签",
+                            placeholder: "多个标签用 | 分隔，如：锁定账户：|交易密码：",
+                            text: $labels
+                        )
+
+                        HStack(spacing: 6) {
+                            Image(systemName: "lock.shield")
+                                .font(.system(size: 11))
+                                .foregroundColor(OB.ink3)
+                            Text("目标解锁窗口必须包含唯一可写的安全输入框（AXSecureTextField）。")
+                                .font(.system(size: 11))
+                                .foregroundColor(OB.ink3)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(16)
+                    .vaultCard()
+
+                    if !errorText.isEmpty {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 12.5))
+                                .foregroundColor(OB.orange)
+                            Text(errorText)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(OB.ink)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(VaultStyle.amberSoft)
+                        )
+                    }
+                }
+                .padding(.horizontal, 22)
+                .padding(.bottom, 16)
+            }
+
+            // 统一底部操作栏
+            HStack(spacing: 8) {
+                Text("添加后仍需录入密码才会启用")
+                    .font(.system(size: 11))
+                    .foregroundColor(OB.ink3)
                 Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("添加") {
+                OBButton(title: "取消", style: .secondary) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                OBButton(title: "添加应用", style: .primary, icon: .plus) {
                     entry.windowRule.labels = labels.components(separatedBy: "|")
                     entry.codeSignRequirement = signature.isEmpty ? nil : signature
-                    do { try add(entry) } catch { errorText = reason(error) }
-                }.keyboardShortcut(.defaultAction)
+                    do {
+                        try add(entry)
+                    } catch {
+                        errorText = reason(error)
+                    }
+                }
+                .keyboardShortcut(.defaultAction)
             }
-        }.padding(24).frame(width: 440)
+            .padding(.horizontal, 22)
+            .padding(.vertical, 14)
+            .background(OB.glassBar2)
+            .overlay(alignment: .top) { Divider().overlay(OB.hairline) }
+        }
+        .frame(width: 492, height: 556)
+        .background(VaultStyle.canvas)
+    }
+
+    private func sheetSectionTitle(_ title: String, icon: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: icon)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(OB.ink3)
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(OB.ink2)
+        }
+    }
+
+    private func sheetField(title: String, placeholder: String, text: Binding<String>, monospace: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(OB.ink2)
+            sheetTextBox(placeholder: placeholder, text: text, monospace: monospace)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func sheetTextBox(placeholder: String, text: Binding<String>, monospace: Bool = false) -> some View {
+        TextField(placeholder, text: text)
+            .textFieldStyle(.plain)
+            .font(monospace ? .system(size: 12, design: .monospaced) : .system(size: 12.5))
+            .foregroundColor(OB.ink)
+            .padding(.horizontal, 10)
+            .frame(height: 32)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(VaultStyle.recessedSurface)
+            )
+    }
+
+    private func pickApplication() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.application]
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.prompt = "选择应用"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        entry.appPath = url.path
+        if entry.bundleId.isEmpty, let bundleID = Bundle(url: url)?.bundleIdentifier {
+            entry.bundleId = bundleID
+        }
+        if entry.name.isEmpty {
+            let display = FileManager.default.displayName(atPath: url.path)
+            entry.name = display.hasSuffix(".app") ? String(display.dropLast(4)) : display
+        }
     }
 }
