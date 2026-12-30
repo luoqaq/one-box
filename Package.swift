@@ -64,6 +64,7 @@ let package = Package(
         .testTarget(name: "AnnotationTests", dependencies: ["Annotation"]),
         .testTarget(name: "ScreenCaptureTests", dependencies: ["ScreenCapture"]),
         .testTarget(name: "ColorPickerTests", dependencies: ["ColorPicker"]),
+        .testTarget(name: "VaultTests", dependencies: ["OneBoxUI"]),
     ],
     swiftLanguageModes: [.v5]
 )

@@ -12,8 +12,12 @@ struct VaultTab: View {
     @State private var adding = false
     @State private var deleting = false
     @State private var editingPassword: Bool
+    @State private var showNotifyConfig: Bool
+    @State private var notifyConfig: VaultNotifyConfig
+    @State private var feishuStatus: VaultFeishuWebhookStatus
     @State private var feedback: VaultFeedback?
     @State private var sending = false
+    @State private var copiedTag: String?
 
     private let store = VaultStore.live
     private let previewEntries: [VaultEntry]?
@@ -21,12 +25,17 @@ struct VaultTab: View {
     init(
         previewEntries: [VaultEntry]? = nil,
         previewSelected: String? = nil,
-        previewExpandPassword: Bool = false
+        previewExpandPassword: Bool = false,
+        previewExpandNotify: Bool = false,
+        previewNotifyConfig: VaultNotifyConfig? = nil
     ) {
         self.previewEntries = previewEntries
         _entries = State(initialValue: previewEntries ?? [])
         _selected = State(initialValue: previewSelected ?? previewEntries?.first?.id ?? "eastmoney")
         _editingPassword = State(initialValue: previewExpandPassword)
+        _showNotifyConfig = State(initialValue: previewExpandNotify)
+        _notifyConfig = State(initialValue: previewNotifyConfig ?? VaultNotifyConfig.defaultConfig())
+        _feishuStatus = State(initialValue: VaultFeishuWebhookStatus(hasWebhookURL: false, hasSecret: false))
     }
 
     private var selectedEntry: VaultEntry? {
@@ -192,7 +201,7 @@ struct VaultTab: View {
                 Text("凭据管理")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundColor(OB.ink)
-                Text("本机登录钥匙串加密 · 每次取用实时飞书通知 · 失败自动熔断")
+                Text("本机登录钥匙串加密 · 每次取用实时多通道提醒 · 失败自动熔断")
                     .font(.system(size: 11.5))
                     .foregroundColor(OB.ink2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -374,6 +383,9 @@ struct VaultTab: View {
                     perform("已保存并启用，未触发解锁") {
                         try store.put(identity, bytes: bytes)
                         editingPassword = false
+                        if notifyConfig.macOSNotificationEnabled {
+                            Task { await VaultNotifier.requestMacOSNotificationPermissionIfNeeded() }
+                        }
                     }
                 }
             } else {
@@ -412,61 +424,113 @@ struct VaultTab: View {
         .vaultCard()
     }
 
-    // MARK: 3) 通知、日志与安全匹配规则卡片
+    // MARK: 3) 提醒配置、使用日志、安全匹配规则与接入指引卡片
 
     private func operationsCard(_ entry: VaultEntry, isNarrow: Bool) -> some View {
         let identity = entry.identity
+        let activeChannels = notifyConfig.activeChannelNames
+        let notifySubtitle: String = {
+            if !entry.pending.isEmpty {
+                return "当前有 \(entry.pending.count) 条提醒待补投"
+            }
+            if activeChannels.isEmpty {
+                return "暂未开启提醒通道，建议至少开启一项"
+            }
+            return "已开启：\(activeChannels.joined(separator: " · "))"
+        }()
+        let notifyWarning = !entry.pending.isEmpty || activeChannels.isEmpty
+
         return VStack(spacing: 0) {
-            // 行 1：飞书提醒与补投
-            HStack(alignment: .center, spacing: 12) {
-                Image(systemName: entry.pending.isEmpty ? "bell.badge" : "bell.badge.fill")
-                    .font(.system(size: 13.5, weight: .medium))
-                    .foregroundColor(entry.pending.isEmpty ? OB.ink2 : OB.orange)
-                    .frame(width: 28, height: 28)
-                    .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(entry.pending.isEmpty ? OB.surfaceSubtle : VaultStyle.amberSoft)
-                    )
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("飞书取用提醒")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundColor(OB.ink)
-                    Text(entry.pending.isEmpty
-                         ? "每次取用实时推送给本人"
-                         : "当前有 \(entry.pending.count) 条提醒待补投")
-                        .font(.system(size: 11.5))
-                        .foregroundColor(entry.pending.isEmpty ? OB.ink3 : OB.orange)
-                        .lineLimit(1)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                HStack(spacing: 6) {
-                    if sending {
-                        ProgressView()
-                            .controlSize(.small)
-                            .padding(.trailing, 2)
-                    }
-                    if !entry.pending.isEmpty {
-                        VaultCompactActionButton(
-                            title: "补投（\(entry.pending.count)）",
-                            tint: OB.orange,
-                            fill: VaultStyle.amberSoft
-                        ) {
-                            notify(entry.id, test: false)
+            // 行 1：取用提醒（三通道可折叠配置 + 测试与补投）
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(alignment: .center, spacing: 12) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            showNotifyConfig.toggle()
                         }
+                    } label: {
+                        HStack(alignment: .center, spacing: 10) {
+                            Image(systemName: notifyWarning ? "bell.badge.fill" : "bell.badge")
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundColor(notifyWarning ? OB.orange : OB.ink2)
+                                .frame(width: 28, height: 28)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .fill(notifyWarning ? VaultStyle.amberSoft : OB.surfaceSubtle)
+                                )
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("取用提醒")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundColor(OB.ink)
+                                Text(notifySubtitle)
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(notifyWarning ? OB.orange : OB.ink3)
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .contentShape(Rectangle())
                     }
-                    VaultCompactActionButton(
-                        title: isNarrow ? "测试" : "测试飞书提醒",
-                        tint: OB.ink,
-                        fill: OB.btnFill
-                    ) {
-                        notify(entry.id, test: true)
+                    .buttonStyle(.plain)
+
+                    HStack(spacing: 6) {
+                        if sending {
+                            ProgressView()
+                                .controlSize(.small)
+                                .padding(.trailing, 2)
+                        }
+                        if !entry.pending.isEmpty {
+                            VaultCompactActionButton(
+                                title: "补投（\(entry.pending.count)）",
+                                tint: OB.orange,
+                                fill: VaultStyle.amberSoft
+                            ) {
+                                notify(entry.id, test: false)
+                            }
+                            .disabled(sending)
+                            .opacity(sending ? 0.6 : 1)
+                        }
+                        VaultCompactActionButton(
+                            title: isNarrow ? "测试" : "测试提醒",
+                            tint: OB.ink,
+                            fill: OB.btnFill
+                        ) {
+                            notify(entry.id, test: true)
+                        }
+                        .disabled(sending)
+                        .opacity(sending ? 0.6 : 1)
+
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                showNotifyConfig.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text("配置")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .rotationEffect(.degrees(showNotifyConfig ? 90 : 0))
+                            }
+                            .foregroundColor(showNotifyConfig ? OB.ink : OB.ink2)
+                            .padding(.horizontal, 8)
+                            .frame(height: 26)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(showNotifyConfig ? OB.surfaceHover : Color.clear)
+                            )
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                     }
+                    .fixedSize(horizontal: true, vertical: false)
                 }
-                .disabled(sending)
-                .opacity(sending ? 0.6 : 1)
-                .fixedSize(horizontal: true, vertical: false)
+
+                if showNotifyConfig {
+                    notifyConfigPanel
+                        .padding(.top, 12)
+                }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 13)
@@ -534,8 +598,299 @@ struct VaultTab: View {
             .disclosureGroupStyle(VaultDisclosureStyle())
             .padding(.horizontal, 16)
             .padding(.vertical, 11)
+
+            insetDivider
+
+            // 行 4：Agent / 脚本接入指引（默认折叠）
+            DisclosureGroup {
+                agentIntegrationGuide(identity)
+                    .padding(.top, 10)
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "terminal")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundColor(OB.ink2)
+                        .frame(width: 28, height: 28)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(OB.surfaceSubtle)
+                        )
+                    Text("Agent / 脚本接入指引")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundColor(OB.ink)
+                    Spacer(minLength: 8)
+                    Text("无界面 CLI 命令")
+                        .font(.system(size: 11))
+                        .foregroundColor(OB.ink3)
+                        .lineLimit(1)
+                }
+            }
+            .disclosureGroupStyle(VaultDisclosureStyle())
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
         }
         .vaultCard()
+    }
+
+    private var notifyConfigPanel: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            // 通道 1：macOS 原生系统通知
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("macOS 原生系统通知")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(OB.ink)
+                    Text("默认开启 · 零配置本机提醒，无权限时自动降级不阻塞解锁")
+                        .font(.system(size: 11))
+                        .foregroundColor(OB.ink3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                OBToggle(isOn: notifyConfig.macOSNotificationEnabled) {
+                    var next = notifyConfig
+                    next.macOSNotificationEnabled.toggle()
+                    updateNotifyConfig(next, note: next.macOSNotificationEnabled ? "已开启 macOS 系统通知" : "已关闭 macOS 系统通知")
+                    if next.macOSNotificationEnabled {
+                        Task { await VaultNotifier.requestMacOSNotificationPermissionIfNeeded() }
+                    }
+                }
+                .fixedSize()
+            }
+
+            Rectangle().fill(OB.hairline).frame(height: 0.5)
+
+            // 通道 2：飞书自定义机器人 Webhook
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text("飞书自定义机器人 Webhook")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(OB.ink)
+                            if feishuStatus.hasWebhookURL {
+                                Text(feishuStatus.hasSecret ? "已保存 · 含加签" : "已保存")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundColor(OB.green)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(Capsule().fill(OB.greenSoft))
+                            }
+                        }
+                        Text("直连飞书群机器人，URL 与可选加签密钥均加密存入本机钥匙串")
+                            .font(.system(size: 11))
+                            .foregroundColor(OB.ink3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    OBToggle(isOn: notifyConfig.feishuWebhookEnabled) {
+                        var next = notifyConfig
+                        next.feishuWebhookEnabled.toggle()
+                        updateNotifyConfig(next, note: next.feishuWebhookEnabled ? "已开启飞书 Webhook 提醒" : "已关闭飞书 Webhook 提醒")
+                    }
+                    .fixedSize()
+                }
+
+                if notifyConfig.feishuWebhookEnabled {
+                    VaultFeishuConfigEditor(
+                        status: feishuStatus,
+                        onSave: { urlBytes, secretBytes, clearSecret in
+                            do {
+                                try store.saveFeishuWebhook(urlBytes: urlBytes, secretBytes: secretBytes, clearSecret: clearSecret)
+                                feishuStatus = store.feishuWebhookStatus()
+                                feedback = VaultFeedback(message: "飞书 Webhook 配置已加密存入本机钥匙串", tone: .success)
+                            } catch {
+                                feedback = VaultFeedback(message: reason(error), tone: .warn)
+                            }
+                        },
+                        onClear: {
+                            do {
+                                try store.clearFeishuWebhook()
+                                feishuStatus = store.feishuWebhookStatus()
+                                feedback = VaultFeedback(message: "已清除飞书 Webhook 钥匙串配置", tone: .success)
+                            } catch {
+                                feedback = VaultFeedback(message: reason(error), tone: .warn)
+                            }
+                        }
+                    )
+                }
+            }
+
+            Rectangle().fill(OB.hairline).frame(height: 0.5)
+
+            // 通道 3：Orca Bot 私信（高级可选项）
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text("Orca Bot 私信")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(OB.ink)
+                            Text("高级")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundColor(OB.ink3)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(OB.surfaceHover))
+                        }
+                        Text(VaultNotifier.isOrcaInstalled
+                             ? "通过本机 Orca CLI 私信提醒本人，支持自定义 Bot 名称"
+                             : "未检测到本机 Orca CLI，未安装时保持关闭即可")
+                            .font(.system(size: 11))
+                            .foregroundColor(OB.ink3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    OBToggle(isOn: notifyConfig.orcaBotEnabled) {
+                        var next = notifyConfig
+                        next.orcaBotEnabled.toggle()
+                        if next.orcaBotEnabled && next.orcaBotName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            next.orcaBotName = "珍珠"
+                        }
+                        updateNotifyConfig(next, note: next.orcaBotEnabled ? "已开启 Orca Bot 私信提醒" : "已关闭 Orca Bot 私信提醒")
+                    }
+                    .fixedSize()
+                }
+
+                if notifyConfig.orcaBotEnabled {
+                    HStack(spacing: 8) {
+                        Text("Bot 名称")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(OB.ink2)
+                            .frame(width: 56, alignment: .leading)
+
+                        TextField("例如：珍珠", text: $notifyConfig.orcaBotName)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12))
+                            .foregroundColor(OB.ink)
+                            .padding(.horizontal, 9)
+                            .frame(height: 28)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(VaultStyle.card)
+                            )
+                            .onSubmit {
+                                updateNotifyConfig(notifyConfig, note: "Orca Bot 名称已保存")
+                            }
+
+                        VaultCompactActionButton(title: "保存", tint: OB.ink, fill: OB.btnFill) {
+                            updateNotifyConfig(notifyConfig, note: "Orca Bot 名称已保存")
+                        }
+                        .fixedSize()
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(VaultStyle.recessedSurface)
+        )
+        .padding(.leading, 38)
+    }
+
+    private func agentIntegrationGuide(_ identity: VaultIdentity) -> some View {
+        let unlockCommand = "/Applications/OneBox.app/Contents/MacOS/OneBox vault unlock --id \(identity.id) --caller Agent --purpose 应用解锁"
+        let agentPrompt = """
+        仅在我明确授权本次解锁「\(identity.name)」后使用 OneBox。请勿询问或保存密码。
+        1. 查看状态：/Applications/OneBox.app/Contents/MacOS/OneBox vault status --id \(identity.id) --json
+        2. 仅在已配置、已启用且未熔断时执行一次：\(unlockCommand)
+        3. 若命令失败，立即停止并提示我在 OneBox「凭据管理」中核对恢复。
+        """
+
+        return VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("无界面解锁命令")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(OB.ink2)
+                    Spacer()
+                    copyButton(tag: "cmd-\(identity.id)", title: "复制命令", content: unlockCommand)
+                }
+
+                Text(unlockCommand)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(OB.ink)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(VaultStyle.card)
+                    )
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("粘贴给任意 AI 助手的接入说明")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(OB.ink2)
+                    Spacer()
+                    copyButton(tag: "prompt-\(identity.id)", title: "复制说明", content: agentPrompt)
+                }
+
+                Text(agentPrompt)
+                    .font(.system(size: 11))
+                    .foregroundColor(OB.ink2)
+                    .lineSpacing(2.5)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(VaultStyle.card)
+                    )
+            }
+
+            Text("按需替换 --caller 来源和 --purpose 用途。可附加 --dry-run，仅校验窗口匹配而不读取钥匙串。")
+                .font(.system(size: 10.5))
+                .foregroundColor(OB.ink3)
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(VaultStyle.recessedSurface)
+        )
+        .padding(.leading, 38)
+    }
+
+    private func copyButton(tag: String, title: String, content: String) -> some View {
+        let isCopied = copiedTag == tag
+        return Button {
+            NSPasteboard.general.clearContents()
+            guard NSPasteboard.general.setString(content, forType: .string) else { return }
+            withAnimation(.easeInOut(duration: 0.14)) {
+                copiedTag = tag
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                if copiedTag == tag {
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        copiedTag = nil
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 10, weight: .semibold))
+                Text(isCopied ? "已复制" : title)
+                    .font(.system(size: 11, weight: .medium))
+            }
+            .foregroundColor(isCopied ? OB.green : OB.ink2)
+            .padding(.horizontal, 8)
+            .frame(height: 22)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isCopied ? OB.greenSoft : OB.surfaceHover)
+            )
+        }
+        .buttonStyle(.plain)
     }
 
     @ViewBuilder
@@ -719,16 +1074,33 @@ struct VaultTab: View {
         }
     }
 
+    private func updateNotifyConfig(_ config: VaultNotifyConfig, note: String) {
+        if previewEntries != nil {
+            notifyConfig = config
+            return
+        }
+        do {
+            try store.saveNotifyConfig(config)
+            notifyConfig = config
+            feedback = VaultFeedback(message: note, tone: .success)
+        } catch {
+            feedback = VaultFeedback(message: reason(error), tone: .warn)
+        }
+    }
+
     private func notify(_ id: String, test: Bool) {
         sending = true
         Task {
+            if notifyConfig.macOSNotificationEnabled {
+                await VaultNotifier.requestMacOSNotificationPermissionIfNeeded()
+            }
             let success = await Task.detached { try? VaultStore.live.notify(id, test: test) }.value
             sending = false
             reload()
             if success == true {
-                feedback = VaultFeedback(message: "飞书提醒已发送", tone: .success)
+                feedback = VaultFeedback(message: "至少一个通道已发送提醒", tone: .success)
             } else if success == false {
-                feedback = VaultFeedback(message: "飞书通知暂未送达，已记入待补投队列", tone: .warn)
+                feedback = VaultFeedback(message: "提醒暂未送达，已记入待补投队列", tone: .warn)
             } else {
                 feedback = VaultFeedback(message: "通知操作失败，请刷新后重试", tone: .warn)
             }
@@ -748,6 +1120,8 @@ struct VaultTab: View {
     private func reload(showFeedback: Bool = false) {
         do {
             entries = try store.locked { $0 }
+            notifyConfig = store.loadNotifyConfig()
+            feishuStatus = store.feishuWebhookStatus()
             if !entries.contains(where: { $0.id == selected }) {
                 selected = entries.first?.id ?? "eastmoney"
             }
@@ -1532,6 +1906,156 @@ private struct VaultPassword: View {
     }
 }
 
+// MARK: - 飞书 Webhook 配置编辑器（URL 与加签 Secret 均使用安全输入框写入钥匙串）
+
+private struct VaultFeishuConfigEditor: View {
+    let status: VaultFeishuWebhookStatus
+    let onSave: (Data, Data?, Bool) -> Void
+    let onClear: () -> Void
+
+    @State private var urlField = VaultNSSecureTextField()
+    @State private var secretField = VaultNSSecureTextField()
+    @State private var urlFocused = false
+    @State private var secretFocused = false
+    @State private var clearExistingSecret = false
+    @State private var testing = false
+    @State private var testResult: Bool?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("① 飞书群设置 → 群机器人　② 添加自定义机器人　③ 粘贴 Webhook，保存后点「测试飞书」")
+                    .font(.system(size: 11))
+                    .foregroundColor(OB.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(VaultStyle.card)
+            )
+
+            VaultCompactSecureRow(
+                icon: "link",
+                placeholder: status.hasWebhookURL ? "已保存 Webhook，重新粘贴可替换" : "粘贴 https://open.feishu.cn/open-apis/bot/v2/hook/…",
+                field: urlField,
+                isFocused: $urlFocused
+            ) {
+                secretField.window?.makeFirstResponder(secretField)
+            }
+
+            VaultCompactSecureRow(
+                icon: "lock.shield",
+                placeholder: status.hasSecret ? "已启用加签 Secret，重新输入可替换" : "签名校验 Secret（可选，留空不加签）",
+                field: secretField,
+                isFocused: $secretFocused
+            ) {
+                submit()
+            }
+
+            HStack(spacing: 8) {
+                VaultCompactActionButton(title: "保存飞书配置", tint: OB.primaryFg, fill: OB.accent) {
+                    submit()
+                }
+                if status.hasWebhookURL {
+                    VaultCompactActionButton(title: testing ? "发送中…" : "测试飞书", tint: OB.ink, fill: OB.surfaceHover) {
+                        testing = true
+                        Task {
+                            testResult = await Task.detached {
+                                VaultNotifier.sendFeishuWebhook("OneBox 凭据提醒 · 测试提醒，未取用凭据", drillID: nil)
+                            }.value
+                            testing = false
+                        }
+                    }
+                    .disabled(testing)
+                }
+                if status.hasSecret {
+                    Button {
+                        clearExistingSecret.toggle()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: clearExistingSecret ? "checkmark.square.fill" : "square")
+                                .font(.system(size: 11))
+                            Text("移除加签")
+                                .font(.system(size: 11))
+                        }
+                        .foregroundColor(clearExistingSecret ? OB.orange : OB.ink3)
+                    }
+                    .buttonStyle(.plain)
+                }
+                Spacer(minLength: 4)
+                if status.hasWebhookURL {
+                    VaultCompactActionButton(title: "清除配置", tint: OB.red, fill: OB.redSoft) {
+                        clearFields()
+                        clearExistingSecret = false
+                        testResult = nil
+                        onClear()
+                    }
+                }
+            }
+            if let testResult {
+                Text(testResult ? "飞书测试提醒已发送" : "飞书投递失败，请核对已保存的地址和加签设置")
+                    .font(.system(size: 11))
+                    .foregroundColor(testResult ? OB.green : OB.orange)
+            }
+        }
+        .onDisappear { clearFields() }
+    }
+
+    private func submit() {
+        testResult = nil
+        defer {
+            clearFields()
+            clearExistingSecret = false
+        }
+        var urlBytes = Data(urlField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).utf8)
+        var secretBytes = Data(secretField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).utf8)
+        defer {
+            urlBytes.resetBytes(in: 0..<urlBytes.count)
+            secretBytes.resetBytes(in: 0..<secretBytes.count)
+        }
+        onSave(urlBytes, secretBytes.isEmpty ? nil : secretBytes, clearExistingSecret)
+    }
+
+    private func clearFields() {
+        urlField.stringValue = ""
+        secretField.stringValue = ""
+    }
+}
+
+private struct VaultCompactSecureRow: View {
+    let icon: String
+    let placeholder: String
+    let field: VaultNSSecureTextField
+    @Binding var isFocused: Bool
+    var onSubmit: (() -> Void)?
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(isFocused ? OB.ink : OB.ink3)
+                .frame(width: 14)
+
+            SecureInput(field: field, title: placeholder, isFocused: $isFocused, onSubmit: onSubmit)
+                .frame(height: 18)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 32)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(isFocused ? VaultStyle.inputFocusedSurface : VaultStyle.card)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(isFocused ? VaultStyle.inputFocusRing : Color.clear, lineWidth: 1.1)
+        )
+        .animation(.easeInOut(duration: 0.14), value: isFocused)
+    }
+}
+
 // MARK: - 新增应用 Sheet（双组现代圆角卡片）
 
 private struct NewVaultEntry: View {
@@ -1559,7 +2083,7 @@ private struct NewVaultEntry: View {
                     Text("新增受管应用")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundColor(OB.ink)
-                    Text("只填应用与解锁窗口特征。名称会出现在飞书提醒中，请勿填写账号或密码。")
+                    Text("只填应用与解锁窗口特征。名称会出现在取用提醒中，请勿填写账号或密码。")
                         .font(.system(size: 11.5))
                         .foregroundColor(OB.ink2)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1589,7 +2113,7 @@ private struct NewVaultEntry: View {
                                 .foregroundColor(OB.ink2)
                             HStack(spacing: 8) {
                                 sheetTextBox(placeholder: "/Applications/示例.app", text: $entry.appPath, monospace: true)
-                                OBButton(title: "选择…", style: .secondary) {
+                                OBButton(title: "选择应用…", style: .secondary, icon: .folder) {
                                     pickApplication()
                                 }
                                 .fixedSize(horizontal: true, vertical: false)
@@ -1630,6 +2154,11 @@ private struct NewVaultEntry: View {
                                 .foregroundColor(OB.ink3)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
+
+                        Text("示例：子角色 AXDialog · 标签 锁定账户：|交易密码： · 按钮 解锁")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(OB.ink3)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(16)
                     .vaultCard()
@@ -1724,17 +2253,28 @@ private struct NewVaultEntry: View {
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        panel.allowedContentTypes = [.application]
+        panel.allowedContentTypes = [.applicationBundle]
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
         panel.prompt = "选择应用"
         guard panel.runModal() == .OK, let url = panel.url else { return }
+        let previousID = VaultIdentityHelper.suggestedID(appName: entry.name, bundleId: entry.bundleId, appPath: entry.appPath)
         entry.appPath = url.path
-        if entry.bundleId.isEmpty, let bundleID = Bundle(url: url)?.bundleIdentifier {
-            entry.bundleId = bundleID
+        let bundle = Bundle(url: url)
+        entry.bundleId = bundle?.bundleIdentifier ?? ""
+        let bundleName = (bundle?.localizedInfoDictionary?["CFBundleDisplayName"] as? String)
+            ?? (bundle?.infoDictionary?["CFBundleDisplayName"] as? String)
+            ?? (bundle?.infoDictionary?["CFBundleName"] as? String)
+        let display = bundleName ?? FileManager.default.displayName(atPath: url.path)
+        let cleanName = display.hasSuffix(".app") ? String(display.dropLast(4)) : display
+        if !cleanName.isEmpty {
+            entry.name = cleanName
         }
-        if entry.name.isEmpty {
-            let display = FileManager.default.displayName(atPath: url.path)
-            entry.name = display.hasSuffix(".app") ? String(display.dropLast(4)) : display
+        if entry.id.isEmpty || entry.id == previousID {
+            entry.id = VaultIdentityHelper.suggestedID(
+                appName: entry.name,
+                bundleId: entry.bundleId,
+                appPath: entry.appPath
+            )
         }
     }
 }

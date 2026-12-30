@@ -36,9 +36,155 @@ func windowIDs(_ pid: pid_t) throws -> Set<CGWindowID> {
                              $0[kCGWindowLayer as String] as? Int == 0 }
         .compactMap { $0[kCGWindowNumber as String] as? CGWindowID })
 }
+
+struct VaultWindowProbe: Equatable {
+    let childCount: Int
+    let matchedLabels: Set<String>
+    let hasSecureField: Bool
+    let hasSubmitButton: Bool
+    let hasNestedDialog: Bool
+
+    init(
+        childCount: Int,
+        matchedLabels: Set<String>,
+        hasSecureField: Bool,
+        hasSubmitButton: Bool,
+        hasNestedDialog: Bool = false
+    ) {
+        self.childCount = childCount
+        self.matchedLabels = matchedLabels
+        self.hasSecureField = hasSecureField
+        self.hasSubmitButton = hasSubmitButton
+        self.hasNestedDialog = hasNestedDialog
+    }
+
+    /// 原窗口内已有渲染子控件且全部解锁特征（标签、安全输入框、提交按钮）均已消失。
+    var unlockFeaturesCleared: Bool {
+        childCount > 0 && matchedLabels.isEmpty && !hasSecureField && !hasSubmitButton && !hasNestedDialog
+    }
+}
+
+enum VaultUnlockCompletion: Equatable {
+    case closed
+    case inPlace
+}
+
+enum VaultPollOutcome: Equatable {
+    case pending
+    case completed(VaultUnlockCompletion)
+}
+
+/// 提交解锁后的纯轮询判据状态机：同时支持「原窗口关闭」与「原窗口原位切页（解锁特征全部消失）」。
+struct VaultUnlockPollTracker {
+    let preset: Bool
+    let requiredStablePolls: Int
+    private(set) var closedCount = 0
+    private(set) var inPlaceClearedCount = 0
+
+    init(preset: Bool, requiredStablePolls: Int = 5) {
+        self.preset = preset
+        self.requiredStablePolls = requiredStablePolls
+    }
+
+    mutating func record(
+        containsOriginalWindow: Bool,
+        otherWindowsAllStandard: Bool,
+        hasAnyWindow: Bool,
+        originalWindowProbe: VaultWindowProbe?
+    ) throws -> VaultPollOutcome {
+        if containsOriginalWindow {
+            try ensure(otherWindowsAllStandard, "出现额外对话框")
+            closedCount = 0
+            if let probe = originalWindowProbe {
+                try ensure(!probe.hasNestedDialog, "出现额外对话框")
+                if probe.unlockFeaturesCleared {
+                    inPlaceClearedCount += 1
+                    if inPlaceClearedCount >= requiredStablePolls {
+                        return .completed(.inPlace)
+                    }
+                    return .pending
+                }
+            }
+            inPlaceClearedCount = 0
+            return .pending
+        } else {
+            try ensure((!preset || hasAnyWindow) && otherWindowsAllStandard, "出现异常窗口")
+            inPlaceClearedCount = 0
+            closedCount += 1
+            if closedCount >= requiredStablePolls {
+                return .completed(.closed)
+            }
+            return .pending
+        }
+    }
+}
+
+/// 安全遍历原窗口控件树（上限 2000 节点，兼容东方财富解锁后 165+ 控件的原位交易界面；超出上限则 fail-closed 返回 nil）。
+func inspectWindowProbe(
+    _ window: AXUIElement,
+    rule: WindowRule,
+    preset: Bool,
+    maxNodes: Int = 2000
+) -> VaultWindowProbe? {
+    let requiredLabels = Set(rule.labels)
+    var stack: [AXUIElement] = [window]
+    var visited = 0
+    var matchedLabels = Set<String>()
+    var hasSecureField = false
+    var hasSubmitButton = false
+    var hasNestedDialog = false
+
+    // 不支持某个可选属性是正常情况，通信失败则整轮作废，不能当作控件消失。
+    var readable = true
+    func read(_ node: AXUIElement, _ key: String) -> CFTypeRef? {
+        var value: CFTypeRef?
+        switch AXUIElementCopyAttributeValue(node, key as CFString, &value) {
+        case .success: return value
+        case .attributeUnsupported, .noValue: return nil
+        default: readable = false; return nil
+        }
+    }
+
+    while let node = stack.popLast() {
+        visited += 1
+        guard visited <= maxNodes, let role = read(node, "AXRole") as? String else { return nil }
+        if visited > 1 {
+            let subrole = read(node, "AXSubrole") as? String
+            if role == "AXSheet" || subrole == "AXDialog" || subrole == "AXSystemDialog" {
+                hasNestedDialog = true
+            }
+            if role == "AXStaticText", let text = read(node, "AXValue") as? String,
+               requiredLabels.contains(text) {
+                matchedLabels.insert(text)
+            }
+            if role == "AXTextField" && (subrole == rule.secureField ||
+                (preset && read(node, "AXRoleDescription") as? String == "secure text field")) {
+                hasSecureField = true
+            }
+            if role == "AXButton", read(node, "AXTitle") as? String == rule.button {
+                hasSubmitButton = true
+            }
+        }
+        if let value = read(node, "AXChildren") {
+            guard let children = value as? [AXUIElement], visited + stack.count + children.count <= maxNodes else { return nil }
+            stack.append(contentsOf: children)
+        }
+        guard readable else { return nil }
+    }
+
+    return VaultWindowProbe(
+        childCount: max(0, visited - 1),
+        matchedLabels: matchedLabels,
+        hasSecureField: hasSecureField,
+        hasSubmitButton: hasSubmitButton,
+        hasNestedDialog: hasNestedDialog
+    )
+}
+
 struct VaultTarget {
     let test: Bool
     let preset: Bool
+    let rule: WindowRule
     let dialogID: CGWindowID
     let app: NSRunningApplication
     let ax: AXUIElement
@@ -49,6 +195,7 @@ struct VaultTarget {
         self.test = test
         preset = identity == .eastmoney
         let rule = identity.windowRule
+        self.rule = rule
         baseline = readLock()
         try ensure(baseline.state == "unlocked" && AXIsProcessTrusted(), "锁屏、会话未知或无辅助功能权限")
         let id = identity.bundleId
@@ -101,7 +248,10 @@ struct VaultTarget {
     }
 
     func safe() -> Bool {
-        belongs(window) && belongs(field) && belongs(button) && !app.isTerminated && !app.isActive && baseline.verified(with: readLock()).state == "unlocked"
+        belongs(window) && belongs(field) && belongs(button) && sessionSafe()
+    }
+    private func sessionSafe() -> Bool {
+        !app.isTerminated && !app.isActive && baseline.verified(with: readLock()).state == "unlocked"
     }
     func fill(_ store: VaultKey) throws {
         try autoreleasepool {
@@ -115,29 +265,42 @@ struct VaultTarget {
             }
         }
     }
-    func submit(_ store: VaultKey) throws {
+    @discardableResult
+    func submit(_ store: VaultKey) throws -> VaultUnlockCompletion {
         try fill(store)
         guard safe(), AXUIElementPerformAction(button,"AXPress" as CFString) == .success else {
             _ = AXUIElementSetAttributeValue(field,"AXValue" as CFString,"" as CFString)
             throw Failure("解锁未提交")
         }
-        var closed = 0
+        var tracker = VaultUnlockPollTracker(preset: preset)
         for _ in 0..<40 {
             usleep(200000)
-            guard safe(), let current = roots(ax) else { throw Failure("结果无法核验") }
-            if current.contains(where:{ CFEqual($0,window) }) {
-                try ensure(current.allSatisfy { CFEqual($0,window) || has($0,"AXSubrole","AXStandardWindow") }, "出现额外对话框")
-                closed = 0
-            } else {
-                try ensure((!preset || !current.isEmpty) && current.allSatisfy { has($0,"AXSubrole","AXStandardWindow") }, "出现异常窗口")
-                closed += 1
-                if closed == 5 {
-                    if !test {
-                        let ids = try windowIDs(app.processIdentifier)
-                        try ensure((!preset || !ids.isEmpty) && !ids.contains(dialogID), "原窗口关闭未确认")
-                    }
-                    return
+            guard sessionSafe(), let current = roots(ax) else { throw Failure("结果无法核验") }
+            let containsOriginal = current.contains(where: { CFEqual($0, window) })
+            let otherAllStandard = current.allSatisfy { CFEqual($0, window) || has($0, "AXSubrole", "AXStandardWindow") }
+            let probe = containsOriginal ? inspectWindowProbe(window, rule: rule, preset: preset) : nil
+            // 提交后原输入框和按钮可被销毁。此时校验进程、会话和现存窗口。
+            guard sessionSafe(), !containsOriginal || belongs(window) else { throw Failure("会话变化") }
+            switch try tracker.record(
+                containsOriginalWindow: containsOriginal,
+                otherWindowsAllStandard: otherAllStandard,
+                hasAnyWindow: !current.isEmpty,
+                originalWindowProbe: probe
+            ) {
+            case .pending:
+                continue
+            case .completed(.closed):
+                if !test {
+                    let ids = try windowIDs(app.processIdentifier)
+                    try ensure((!preset || !ids.isEmpty) && !ids.contains(dialogID), "原窗口关闭未确认")
                 }
+                return .closed
+            case .completed(.inPlace):
+                if !test {
+                    let ids = try windowIDs(app.processIdentifier)
+                    try ensure(ids.contains(dialogID), "原窗口状态异常")
+                }
+                return .inPlace
             }
         }
         throw Failure("解锁框未关闭")

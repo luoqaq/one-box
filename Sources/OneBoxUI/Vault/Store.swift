@@ -1,6 +1,7 @@
 import Cocoa
 import Security
 import CryptoKit
+import UserNotifications
 
 struct Failure: Error {
     let reason: String
@@ -47,6 +48,58 @@ struct VaultIdentity: Codable, Equatable {
     }
 }
 
+enum VaultIdentityHelper {
+    /// 根据应用名称、Bundle ID 或路径生成符合校验规则的默认小写条目 ID。
+    static func suggestedID(appName: String, bundleId: String, appPath: String) -> String {
+        let bundleParts = bundleId
+            .split(separator: ".")
+            .map(String.init)
+            .filter { !$0.isEmpty }
+        let genericSegments: Set<String> = ["com", "cn", "org", "net", "io", "app", "mac", "macos", "desktop", "client", "explore"]
+        let meaningfulBundlePart = bundleParts.reversed().first { !genericSegments.contains($0.lowercased()) }
+            ?? bundleParts.last
+
+        let fileStem = URL(fileURLWithPath: appPath).deletingPathExtension().lastPathComponent
+        let candidates = [meaningfulBundlePart, appName, fileStem].compactMap { $0 }
+
+        for raw in candidates {
+            let cleaned = sanitize(raw)
+            if !cleaned.isEmpty { return cleaned }
+        }
+        return "app"
+    }
+
+    private static func sanitize(_ raw: String) -> String {
+        let lowered = raw.lowercased()
+        var out = ""
+        var prevSep = false
+        for scalar in lowered.unicodeScalars {
+            if (scalar >= "a" && scalar <= "z") || (scalar >= "0" && scalar <= "9") {
+                out.unicodeScalars.append(scalar)
+                prevSep = false
+            } else if scalar == "-" || scalar == "_" || scalar == " " || scalar == "." {
+                if !out.isEmpty && !prevSep {
+                    out.append("-")
+                    prevSep = true
+                }
+            }
+        }
+        while out.hasSuffix("-") || out.hasSuffix("_") { out.removeLast() }
+        guard !out.isEmpty else { return "" }
+        if let first = out.unicodeScalars.first, !(first >= "a" && first <= "z") {
+            out = "app-" + out
+        }
+        if out.hasPrefix("drill-") {
+            out = "app-" + out
+        }
+        if out.count > 48 {
+            out = String(out.prefix(48))
+            while out.hasSuffix("-") || out.hasSuffix("_") { out.removeLast() }
+        }
+        return out
+    }
+}
+
 struct VaultEntry: Codable, Identifiable {
     let identity: VaultIdentity
     var id: String { identity.id }
@@ -62,6 +115,333 @@ struct VaultEntry: Codable, Identifiable {
     }
 }
 
+// MARK: - 通用三通道通知配置与钥匙串凭据
+
+struct VaultNotifyConfig: Codable, Equatable {
+    var macOSNotificationEnabled: Bool
+    var feishuWebhookEnabled: Bool
+    var orcaBotEnabled: Bool
+    var orcaBotName: String
+
+    static func defaultConfig(orcaInstalled: Bool = VaultNotifier.isOrcaInstalled) -> VaultNotifyConfig {
+        VaultNotifyConfig(
+            macOSNotificationEnabled: true,
+            feishuWebhookEnabled: false,
+            orcaBotEnabled: orcaInstalled,
+            orcaBotName: orcaInstalled ? "珍珠" : ""
+        )
+    }
+
+    var activeChannelNames: [String] {
+        var names: [String] = []
+        if macOSNotificationEnabled { names.append("系统通知") }
+        if feishuWebhookEnabled { names.append("飞书 Webhook") }
+        if orcaBotEnabled && !orcaBotName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            names.append("Orca Bot")
+        }
+        return names
+    }
+}
+
+struct VaultFeishuWebhookStatus: Equatable {
+    let hasWebhookURL: Bool
+    let hasSecret: Bool
+}
+
+struct VaultNotifySecretKey {
+    enum Kind: String {
+        case feishuWebhookURL = "feishu.webhook"
+        case feishuWebhookSecret = "feishu.secret"
+    }
+
+    let kind: Kind
+    let drillID: UUID?
+
+    init(_ kind: Kind, drillID: UUID? = nil) {
+        self.kind = kind
+        self.drillID = drillID
+    }
+
+    var serviceName: String {
+        if let drillID {
+            return "local.luo.onebox.vault.notify.drill.\(drillID.uuidString.lowercased()).\(kind.rawValue)"
+        }
+        return "local.luo.onebox.vault.notify.\(kind.rawValue)"
+    }
+
+    func query() throws -> [CFString: Any] {
+        var keychain: SecKeychain?
+        try checked(SecKeychainOpen(
+            fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Keychains/login.keychain-db").path,
+            &keychain
+        ))
+        guard let keychain else { throw Failure("登录钥匙串不可用") }
+        return [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: serviceName,
+            kSecAttrAccount: kind.rawValue,
+            kSecAttrSynchronizable: false,
+            kSecMatchSearchList: [keychain]
+        ]
+    }
+
+    func put(_ bytes: Data) throws {
+        try ensure(!bytes.isEmpty, "通知配置为空")
+        var q = try query()
+        let updateStatus = SecItemUpdate(q as CFDictionary, [kSecValueData: bytes] as CFDictionary)
+        if updateStatus != errSecItemNotFound {
+            return try checked(updateStatus)
+        }
+        q[kSecUseKeychain] = (q.removeValue(forKey: kSecMatchSearchList) as! [SecKeychain])[0]
+        q[kSecValueData] = bytes
+        try checked(SecItemAdd(q as CFDictionary, nil))
+    }
+
+    func remove() throws {
+        let q = try query() as CFDictionary
+        let code = SecItemDelete(q)
+        if code != errSecItemNotFound { try checked(code) }
+    }
+
+    func read() throws -> Data? {
+        var q = try query()
+        var item: CFTypeRef?
+        q[kSecReturnData] = true
+        let code = SecItemCopyMatching(q as CFDictionary, &item)
+        if code == errSecItemNotFound { return nil }
+        try checked(code)
+        guard let data = item as? Data, !data.isEmpty else { return nil }
+        return data
+    }
+
+    func exists() -> Bool {
+        guard let q = try? query() else { return false }
+        return SecItemCopyMatching(q as CFDictionary, nil) == errSecSuccess
+    }
+}
+
+enum VaultFeishuWebhook {
+    /// 校验飞书自定义机器人 Webhook 地址（强制 HTTPS）。
+    static func validateURL(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let url = URL(string: trimmed),
+              url.scheme?.lowercased() == "https",
+              url.host?.lowercased() == "open.feishu.cn",
+              url.user == nil, url.password == nil, url.port == nil || url.port == 443,
+              url.path.range(of: #"^/open-apis/bot/v2/hook/[a-zA-Z0-9_-]+\z"#, options: .regularExpression) != nil else {
+            return nil
+        }
+        return url
+    }
+
+    /// 飞书官方自定义机器人签名校验：以 `timestamp + "\n" + secret` 作为 HMAC-SHA256 密钥对空串签名并 Base64 编码。
+    static func sign(timestamp: Int64, secret: Data) -> String {
+        var keyMaterial = Data("\(timestamp)\n".utf8)
+        keyMaterial.append(secret)
+        defer { keyMaterial.resetBytes(in: 0..<keyMaterial.count) }
+        let key = SymmetricKey(data: keyMaterial)
+        let mac = HMAC<SHA256>.authenticationCode(for: Data(), using: key)
+        return Data(mac).base64EncodedString()
+    }
+
+    static func makePayload(text: String, secret: Data?, timestamp: Int64 = Int64(Date().timeIntervalSince1970)) throws -> Data {
+        var body: [String: Any] = [
+            "msg_type": "text",
+            "content": ["text": text]
+        ]
+        if let secret, !secret.isEmpty {
+            body["timestamp"] = String(timestamp)
+            body["sign"] = sign(timestamp: timestamp, secret: secret)
+        }
+        return try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+    }
+
+    static func isSuccessResponse(statusCode: Int, data: Data) -> Bool {
+        guard (200..<300).contains(statusCode) else { return false }
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        if let code = json["code"] as? Int { return code == 0 }
+        if let status = json["StatusCode"] as? Int { return status == 0 }
+        return false
+    }
+
+    static func send(url: URL, secret: Data?, text: String, timeout: TimeInterval = 12) -> Bool {
+        guard let payload = try? makePayload(text: text, secret: secret) else { return false }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        request.httpMethod = "POST"
+        request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        request.httpBody = payload
+
+        final class NoRedirect: NSObject, URLSessionTaskDelegate {
+            func urlSession(_ session: URLSession, task: URLSessionTask,
+                            willPerformHTTPRedirection response: HTTPURLResponse,
+                            newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+                completionHandler(nil)
+            }
+        }
+        let session = URLSession(configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+
+        let semaphore = DispatchSemaphore(value: 0)
+        final class Box: @unchecked Sendable { var ok = false }
+        let box = Box()
+
+        let task = session.dataTask(with: request) { data, response, error in
+            defer { semaphore.signal() }
+            guard error == nil,
+                  let http = response as? HTTPURLResponse,
+                  let data else { return }
+            box.ok = isSuccessResponse(statusCode: http.statusCode, data: data)
+        }
+        task.resume()
+        guard semaphore.wait(timeout: .now() + timeout + 2) == .success else { return false }
+        return box.ok
+    }
+}
+
+struct VaultNotifier {
+    static let orcaBinaryPath = "/Applications/Orca.app/Contents/Resources/bin/orca"
+    static var isOrcaInstalled: Bool {
+        fm.isExecutableFile(atPath: orcaBinaryPath)
+    }
+
+    let deliverMacOS: (String) -> Bool
+    let deliverFeishu: (String) -> Bool
+    let deliverOrca: (String, String) -> Bool
+
+    init(
+        deliverMacOS: @escaping (String) -> Bool,
+        deliverFeishu: @escaping (String) -> Bool,
+        deliverOrca: @escaping (String, String) -> Bool
+    ) {
+        self.deliverMacOS = deliverMacOS
+        self.deliverFeishu = deliverFeishu
+        self.deliverOrca = deliverOrca
+    }
+
+    init(store: VaultStore) {
+        self.deliverMacOS = { message in
+            Self.sendMacOSNotification(message)
+        }
+        self.deliverFeishu = { message in
+            Self.sendFeishuWebhook(message, drillID: store.drillID)
+        }
+        self.deliverOrca = { message, botName in
+            Self.sendOrcaBot(message, botName: botName)
+        }
+    }
+
+    /// 依次投递所有已启用的通道；只要任一通道成功即返回 true（清空待补队列），全部失败或均未启用则返回 false。
+    func deliver(_ message: String, config: VaultNotifyConfig) -> Bool {
+        var anySucceeded = false
+        if config.macOSNotificationEnabled {
+            if deliverMacOS(message) { anySucceeded = true }
+        }
+        if config.feishuWebhookEnabled {
+            if deliverFeishu(message) { anySucceeded = true }
+        }
+        let bot = config.orcaBotName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if config.orcaBotEnabled && !bot.isEmpty {
+            if deliverOrca(message, bot) { anySucceeded = true }
+        }
+        return anySucceeded
+    }
+
+    static var canUseUserNotifications: Bool {
+        Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
+    }
+
+    static func requestMacOSNotificationPermissionIfNeeded() async {
+        guard canUseUserNotifications else { return }
+        let center = UNUserNotificationCenter.current()
+        guard await center.notificationSettings().authorizationStatus == .notDetermined else { return }
+        _ = try? await center.requestAuthorization(options: [.alert, .sound])
+    }
+
+    static func sendMacOSNotification(_ message: String) -> Bool {
+        guard canUseUserNotifications else { return false }
+        let center = UNUserNotificationCenter.current()
+        let settingsSem = DispatchSemaphore(value: 0)
+        final class StatusBox: @unchecked Sendable { var status: UNAuthorizationStatus = .notDetermined }
+        let statusBox = StatusBox()
+
+        center.getNotificationSettings { settings in
+            statusBox.status = settings.authorizationStatus
+            settingsSem.signal()
+        }
+        guard settingsSem.wait(timeout: .now() + 2) == .success else { return false }
+        guard statusBox.status == .authorized || statusBox.status == .provisional else {
+            return false
+        }
+
+        let content = UNMutableNotificationContent()
+        content.title = "OneBox 凭据提醒"
+        content.body = message
+        content.sound = .default
+
+        let request = UNNotificationRequest(
+            identifier: "onebox.vault.\(UUID().uuidString)",
+            content: content,
+            trigger: nil
+        )
+        let addSem = DispatchSemaphore(value: 0)
+        final class ResultBox: @unchecked Sendable { var ok = false }
+        let resultBox = ResultBox()
+
+        center.add(request) { error in
+            resultBox.ok = (error == nil)
+            addSem.signal()
+        }
+        guard addSem.wait(timeout: .now() + 2) == .success else { return false }
+        return resultBox.ok
+    }
+
+    static func sendFeishuWebhook(_ message: String, drillID: UUID?) -> Bool {
+        guard var urlData = try? VaultNotifySecretKey(.feishuWebhookURL, drillID: drillID).read() else {
+            return false
+        }
+        defer { urlData.resetBytes(in: 0..<urlData.count) }
+        guard let urlText = String(data: urlData, encoding: .utf8),
+              let url = VaultFeishuWebhook.validateURL(urlText) else {
+            return false
+        }
+        var secretData: Data?
+        do { secretData = try VaultNotifySecretKey(.feishuWebhookSecret, drillID: drillID).read() }
+        catch { return false }
+        defer {
+            if var s = secretData {
+                s.resetBytes(in: 0..<s.count)
+                secretData = nil
+            }
+        }
+        return VaultFeishuWebhook.send(url: url, secret: secretData, text: message)
+    }
+
+    static func sendOrcaBot(_ message: String, botName: String) -> Bool {
+        guard isOrcaInstalled else { return false }
+        let trimmedBot = botName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedBot.isEmpty else { return false }
+
+        let url = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: url) }
+        let task = Process(), pipe = Pipe()
+        task.executableURL = URL(fileURLWithPath: orcaBinaryPath)
+        task.arguments = ["bot", "post", "--to", "owner", "--bot", trimmedBot, "--text-file", url.path, "--environment", "local", "--json"]
+        task.standardOutput = pipe
+        task.standardError = FileHandle.nullDevice
+        task.standardInput = FileHandle.nullDevice
+        do {
+            try Data(message.utf8).write(to: url, options: .withoutOverwriting)
+            try task.run()
+            DispatchQueue.global().asyncAfter(deadline: .now() + 20) { if task.isRunning { task.terminate() } }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            task.waitUntilExit()
+            let response = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            return task.terminationStatus == 0 && response?["ok"] as? Bool == true
+        } catch { return false }
+    }
+}
+
 private let fm = FileManager.default
 struct VaultStore {
     let drillID: UUID?
@@ -71,6 +451,7 @@ struct VaultStore {
         return fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/OneBox/Vault")
     }
     var file: URL { dir.appendingPathComponent("entries.json") }
+    var notifyConfigFile: URL { dir.appendingPathComponent("notify.json") }
 
     func locked<T>(_ body: (inout [VaultEntry]) throws -> T) throws -> T {
         try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -125,6 +506,53 @@ struct VaultStore {
             try save(entries)
         }
     }
+
+    func loadNotifyConfig(orcaInstalled: Bool = VaultNotifier.isOrcaInstalled) -> VaultNotifyConfig {
+        guard fm.fileExists(atPath: notifyConfigFile.path),
+              let data = try? Data(contentsOf: notifyConfigFile),
+              let config = try? JSONDecoder().decode(VaultNotifyConfig.self, from: data) else {
+            return .defaultConfig(orcaInstalled: orcaInstalled)
+        }
+        return config
+    }
+
+    func saveNotifyConfig(_ config: VaultNotifyConfig) throws {
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try JSONEncoder().encode(config).write(to: notifyConfigFile, options: .atomic)
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: notifyConfigFile.path)
+    }
+
+    func feishuWebhookStatus() -> VaultFeishuWebhookStatus {
+        VaultFeishuWebhookStatus(
+            hasWebhookURL: VaultNotifySecretKey(.feishuWebhookURL, drillID: drillID).exists(),
+            hasSecret: VaultNotifySecretKey(.feishuWebhookSecret, drillID: drillID).exists()
+        )
+    }
+
+    func saveFeishuWebhook(urlBytes: Data, secretBytes: Data?, clearSecret: Bool = false) throws {
+        let urlText = String(decoding: urlBytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !urlText.isEmpty {
+            guard VaultFeishuWebhook.validateURL(urlText) != nil else {
+                throw Failure("请输入有效的 https:// 飞书 Webhook 地址")
+            }
+            var cleanURL = Data(urlText.utf8)
+            defer { cleanURL.resetBytes(in: 0..<cleanURL.count) }
+            try VaultNotifySecretKey(.feishuWebhookURL, drillID: drillID).put(cleanURL)
+        } else if !VaultNotifySecretKey(.feishuWebhookURL, drillID: drillID).exists() {
+            throw Failure("请输入有效的 https:// 飞书 Webhook 地址")
+        }
+
+        if clearSecret {
+            try VaultNotifySecretKey(.feishuWebhookSecret, drillID: drillID).remove()
+        } else if let secretBytes, !secretBytes.isEmpty {
+            try VaultNotifySecretKey(.feishuWebhookSecret, drillID: drillID).put(secretBytes)
+        }
+    }
+
+    func clearFeishuWebhook() throws {
+        try VaultNotifySecretKey(.feishuWebhookURL, drillID: drillID).remove()
+        try VaultNotifySecretKey(.feishuWebhookSecret, drillID: drillID).remove()
+    }
 }
 
 struct VaultKey {
@@ -164,23 +592,4 @@ struct VaultKey {
         guard let bytes = item as? Data, !bytes.isEmpty else { throw Failure("凭据为空") }
         return bytes
     }
-}
-func post(_ message: String) -> Bool {
-    let url = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    defer { try? fm.removeItem(at: url) }
-    let task = Process(), pipe = Pipe()
-    task.executableURL = URL(fileURLWithPath:"/Applications/Orca.app/Contents/Resources/bin/orca")
-    task.arguments = ["bot","post","--to","owner","--bot","珍珠","--text-file",url.path,"--environment","local","--json"]
-    task.standardOutput = pipe
-    task.standardError = FileHandle.nullDevice
-    task.standardInput = FileHandle.nullDevice
-    do {
-        try Data(message.utf8).write(to:url, options:.withoutOverwriting)
-        try task.run()
-        DispatchQueue.global().asyncAfter(deadline:.now()+20) { if task.isRunning { task.terminate() } }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        task.waitUntilExit()
-        let response = try JSONSerialization.jsonObject(with:data) as? [String:Any]
-        return task.terminationStatus == 0 && response?["ok"] as? Bool == true
-    } catch { return false }
 }

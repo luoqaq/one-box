@@ -1,7 +1,10 @@
 import Cocoa
 
 extension VaultStore {
-    func notify(_ id: String, test: Bool, deliver: (String) -> Bool = post) throws -> Bool {
+    func notify(_ id: String, test: Bool, deliver: ((String) -> Bool)? = nil) throws -> Bool {
+        let send: (String) -> Bool = deliver ?? { message in
+            VaultNotifier(store: self).deliver(message, config: self.loadNotifyConfig())
+        }
         let identity = try locked { entries in
             guard let i = entries.firstIndex(where: { $0.id == id }) else { throw Failure("条目不存在") }
             if test {
@@ -20,7 +23,7 @@ extension VaultStore {
                 Array(entries.first(where: { $0.identity == identity })?.pending.prefix(12) ?? [])
             }
             if batch.isEmpty { return true }
-            guard deliver("凭据提醒\n" + batch.joined(separator: "\n")) else { return false }
+            guard send("凭据提醒\n" + batch.joined(separator: "\n")) else { return false }
             try update(identity) { entry in
                 try ensure(entry.pending.starts(with: batch), "通知队列已变化")
                 entry.pending.removeFirst(batch.count)
@@ -29,7 +32,7 @@ extension VaultStore {
     }
 
     func unlock(id: String, caller: String, purpose: String, dry: Bool) throws -> Int32 {
-        let source = ["珍珠","Orca","orca","本人","eastmoney","隔离演练"].contains(caller) ? caller : "其他来源（脱敏）"
+        let source = ["Agent","脚本","珍珠","Orca","orca","本人","eastmoney","隔离演练"].contains(caller) ? caller : "其他来源（脱敏）"
         let goal = ["读取持仓","查询持仓","查询资金","查询委托","查询成交","隔离演练","状态检查","应用解锁"].contains(purpose) ? purpose : "其他用途（脱敏）"
         let prefix = "来源：\(source) 目的：\(goal) 结果："
         let status: Int32 = try locked { entries in
@@ -54,10 +57,10 @@ extension VaultStore {
                 entries[i] = original
                 do {
                     let target = try VaultTarget(identity, test: drillID != nil)
-                    try target.submit(VaultKey(identity))
+                    let completion = try target.submit(VaultKey(identity))
                     entries[i].enabled = true
                     entries[i].fused = false
-                    result = "解锁框已关闭"
+                    result = completion == .inPlace ? "已原位解锁" : "解锁框已关闭"
                     code = 0
                 } catch { result = reason(error) + "，已停用并熔断" }
             }
