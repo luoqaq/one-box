@@ -410,4 +410,148 @@ struct VaultTests {
         )
         try sample.validate()
     }
+
+    // MARK: - 5. 多应用 + 单应用多凭据结构升级、平滑兼容迁移与 CLI 寻址
+
+    @Test("旧版单条目 entries.json 平滑迁移为多凭据结构且复用原 Keychain 服务名")
+    func legacySingleEntryJSONMigratesSmoothly() throws {
+        let legacyJSON = #"""
+        [
+          {
+            "identity": {
+              "id": "eastmoney",
+              "name": "东方财富",
+              "bundleId": "com.eastmoney.explore",
+              "appPath": "/Applications/东方财富 2.app",
+              "codeSignRequirement": "identifier \"com.eastmoney.explore\" and anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.9] exists",
+              "windowRule": {
+                "subrole": "AXDialog",
+                "labels": ["锁定账户：", "交易密码："],
+                "secureField": "AXSecureTextField",
+                "button": "解锁"
+              }
+            },
+            "configured": true,
+            "enabled": true,
+            "fused": false,
+            "log": ["2026-12-30T10:00:00Z 东方财富 · 已保存并启用，未取用"],
+            "pending": ["2026-12-30T10:05:00Z 东方财富 · 待补提醒"]
+          }
+        ]
+        """#
+
+        let decoded = try JSONDecoder().decode([VaultEntry].self, from: Data(legacyJSON.utf8))
+        #expect(decoded.count == 1)
+        let entry = try #require(decoded.first)
+        #expect(entry.identity == .eastmoney)
+        #expect(entry.credentials.count == 1)
+        let cred = try #require(entry.credentials.first)
+        #expect(cred.id == VaultCredential.defaultID)
+        #expect(cred.label == VaultCredential.defaultLabel)
+        #expect(cred.configured)
+        #expect(cred.enabled)
+        #expect(!cred.fused)
+        #expect(cred.log.count == 1)
+        #expect(cred.pending.count == 1)
+
+        // 默认凭据继续复用原有 Keychain service 名称，确保已存密码零迁移丢失。
+        #expect(VaultKey(.eastmoney).serviceName == "local.luo.onebox.vault.eastmoney")
+        #expect(VaultKey(.eastmoney, credentialID: "margin").serviceName == "local.luo.onebox.vault.eastmoney.margin")
+        #expect(VaultCredentialMetaKey(.eastmoney, credentialID: "margin").serviceName == "local.luo.onebox.vault.meta.eastmoney.margin")
+    }
+
+    @Test("单应用多凭据独立管理：新增、独立启停/熔断、通知队列隔离与删除策略")
+    func multiCredentialPerAppLifecycleAndIsolation() throws {
+        let store = VaultStore(drillID: UUID())
+        defer { try? FileManager.default.removeItem(at: store.dir) }
+
+        let added = try store.addCredential(to: .eastmoney, id: "margin", label: "两融账户")
+        #expect(added.id == "margin")
+        #expect(added.label == "两融账户")
+
+        // 独立修改两条凭据状态，互不干扰。
+        try store.updateCredential(.eastmoney, credentialID: VaultCredential.defaultID) { cred in
+            cred.label = "普通资金账户"
+            cred.configured = true
+            cred.enabled = true
+            cred.hasAccount = true
+        }
+        try store.updateCredential(.eastmoney, credentialID: "margin") { cred in
+            cred.configured = true
+            cred.enabled = false
+            cred.fused = true
+            cred.hasNote = true
+        }
+
+        let snapshot = try store.locked { $0 }
+        let em = try #require(snapshot.first)
+        #expect(em.credentials.count == 2)
+        #expect(em.activeCredentialCount == 1)
+        #expect(em.fusedCredentialCount == 1)
+        #expect(em.credential(id: "default")?.hasAccount == true)
+        #expect(em.credential(id: "margin")?.hasNote == true)
+
+        // 测试提醒按凭据条目隔离队列，不串条目。
+        let ok = try store.notify("eastmoney", credentialID: "margin", test: true) { msg in
+            msg.contains("两融账户") && msg.contains("测试提醒")
+        }
+        #expect(ok)
+        let afterNotify = try store.locked { $0.first }
+        #expect(afterNotify?.credential(id: "margin")?.log.count == 1)
+        #expect(afterNotify?.credential(id: "default")?.log.isEmpty == true)
+
+        // 删除多凭据中的非最后一条无 pending 凭据会将其移除。
+        try store.deleteCredential(.eastmoney, credentialID: "margin")
+        let afterDelete = try store.locked { $0.first }
+        #expect(afterDelete?.credentials.count == 1)
+        #expect(afterDelete?.credentials.first?.id == "default")
+
+        // 删除最后一条凭据时保留空白占位。
+        try store.deleteCredential(.eastmoney, credentialID: "default")
+        let afterDeleteLast = try store.locked { $0.first }
+        #expect(afterDeleteLast?.credentials.count == 1)
+        #expect(afterDeleteLast?.credentials.first?.configured == false)
+    }
+
+    @Test("CLI 寻址解析：兼容单凭据直查、多凭据强制显式指定，支持 --credential 与 app/cred 语法")
+    func cliLocatorAndCredentialResolution() throws {
+        let singleEntries = [VaultEntry(identity: .eastmoney)]
+        let resolvedSingle = try VaultStore.resolveCredential(in: singleEntries, id: "eastmoney", credentialID: nil)
+        #expect(resolvedSingle.appIndex == 0 && resolvedSingle.credIndex == 0)
+
+        let multiEntries = [
+            VaultEntry(
+                identity: .eastmoney,
+                credentials: [
+                    VaultCredential(id: "default", label: "普通账户"),
+                    VaultCredential(id: "margin", label: "两融账户")
+                ]
+            )
+        ]
+
+        // 多凭据未指定凭据 ID 时必须报错拦截，防止误用错误账号密码。
+        #expect(throws: Failure.self) {
+            _ = try VaultStore.resolveCredential(in: multiEntries, id: "eastmoney", credentialID: nil)
+        }
+
+        // 支持 --id + --credential 和 --id app/cred 两种显式写法。
+        let byFlag = try VaultStore.resolveCredential(in: multiEntries, id: "eastmoney", credentialID: "margin")
+        #expect(byFlag.appIndex == 0 && byFlag.credIndex == 1)
+
+        let bySlash = try VaultStore.resolveCredential(in: multiEntries, id: "eastmoney/margin", credentialID: nil)
+        #expect(bySlash.appIndex == 0 && bySlash.credIndex == 1)
+
+        // 同时传 app/cred 和 --credential 报错。
+        #expect(throws: Failure.self) {
+            _ = try VaultTargetLocator.parse(id: "eastmoney/margin", credential: "margin")
+        }
+
+        // 凭据 ID 自动建议避开冲突且始终合法。
+        let suggested1 = VaultIdentityHelper.suggestedCredentialID(label: "Margin Account", existingIDs: ["default"])
+        #expect(suggested1 == "margin-account")
+        let suggested2 = VaultIdentityHelper.suggestedCredentialID(label: "Margin Account", existingIDs: ["default", "margin-account"])
+        #expect(suggested2 == "margin-account-2")
+        let suggestedChinese = VaultIdentityHelper.suggestedCredentialID(label: "信用账户", existingIDs: ["default", "cred"])
+        #expect(suggestedChinese == "cred-2")
+    }
 }

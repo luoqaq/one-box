@@ -21,8 +21,8 @@ func drill() throws {
     defer {
         if !cleaned {
             do {
-                try VaultKey(identity).remove()
-                try VaultKey(control).remove()
+                try VaultKey(identity, drillID: uuid).remove()
+                try VaultKey(control, drillID: uuid).remove()
                 try FileManager.default.removeItem(at: store.dir)
             }
             catch { print("演练清理失败") }
@@ -86,7 +86,7 @@ func drill() throws {
         try ensure(entries.allSatisfy { $0.pending.isEmpty }, "补投后队列未清空")
     }
     try store.delete(identity)
-    try ensure(try VaultKey(control).read() == marker, "其他应用凭据变化")
+    try ensure(try VaultKey(control, drillID: uuid).read() == marker, "其他应用凭据变化")
     try store.update(control) { entry in
         try ensure(entry.enabled && !entry.fused && entry.pending.isEmpty, "其他应用状态变化")
     }

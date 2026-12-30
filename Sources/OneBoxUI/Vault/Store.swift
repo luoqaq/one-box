@@ -120,20 +120,191 @@ enum VaultIdentityHelper {
         }
         return out
     }
+
+    /// 根据凭据标签生成应用内唯一、符合小写规则的凭据 ID。
+    static func suggestedCredentialID(label: String, existingIDs: Set<String>) -> String {
+        let baseRaw = sanitize(label)
+        let base = baseRaw.isEmpty ? "cred" : baseRaw
+        if !existingIDs.contains(base) {
+            return base
+        }
+        for index in 2...999 {
+            let suffix = "-\(index)"
+            let trimmedBase = String(base.prefix(max(1, 48 - suffix.count)))
+            let candidate = trimmedBase + suffix
+            if !existingIDs.contains(candidate) {
+                return candidate
+            }
+        }
+        return "cred-\(UUID().uuidString.prefix(8).lowercased())"
+    }
 }
 
-struct VaultEntry: Codable, Identifiable {
-    let identity: VaultIdentity
-    var id: String { identity.id }
-    var configured = false
-    var enabled = false
-    var fused = false
+struct VaultCredentialMeta: Codable, Equatable {
+    var account: String?
+    var note: String?
+
+    var isEmpty: Bool {
+        (account?.isEmpty ?? true) && (note?.isEmpty ?? true)
+    }
+}
+
+struct VaultCredential: Codable, Identifiable, Equatable {
+    static let defaultID = "default"
+    static let defaultLabel = "默认凭据"
+
+    var id: String
+    var label: String
+    var configured: Bool = false
+    var hasAccount: Bool = false
+    var hasNote: Bool = false
+    var enabled: Bool = false
+    var fused: Bool = false
     var log: [String] = []
     var pending: [String] = []
-    mutating func record(_ text: String, notify: Bool = true) {
-        let line = ISO8601DateFormatter().string(from: Date()) + " " + identity.name + " · " + text
+
+    init(
+        id: String = defaultID,
+        label: String = defaultLabel,
+        configured: Bool = false,
+        hasAccount: Bool = false,
+        hasNote: Bool = false,
+        enabled: Bool = false,
+        fused: Bool = false,
+        log: [String] = [],
+        pending: [String] = []
+    ) {
+        self.id = id
+        self.label = label
+        self.configured = configured
+        self.hasAccount = hasAccount
+        self.hasNote = hasNote
+        self.enabled = enabled
+        self.fused = fused
+        self.log = log
+        self.pending = pending
+    }
+
+    func validate() throws {
+        try ensure(
+            id.range(of: #"^[a-z][a-z0-9_-]{0,47}\z"#, options: .regularExpression) != nil,
+            "凭据 ID 请用小写字母开头，限字母、数字、横线和下划线"
+        )
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        try ensure(!trimmed.isEmpty && trimmed.count <= 48, "凭据名称不能为空且不超过 48 个字符")
+    }
+
+    mutating func record(appName: String, _ text: String, notify: Bool = true) {
+        let suffix = label == Self.defaultLabel ? "" : "（\(label)）"
+        let line = ISO8601DateFormatter().string(from: Date()) + " " + appName + suffix + " · " + text
         log = Array((log + [line]).suffix(200))
         if notify { pending.append(line) }
+    }
+}
+
+struct VaultEntry: Codable, Identifiable, Equatable {
+    let identity: VaultIdentity
+    var id: String { identity.id }
+    var credentials: [VaultCredential]
+
+    init(identity: VaultIdentity, credentials: [VaultCredential]) {
+        self.identity = identity
+        self.credentials = credentials.isEmpty ? [VaultCredential()] : credentials
+    }
+
+    init(
+        identity: VaultIdentity,
+        configured: Bool = false,
+        enabled: Bool = false,
+        fused: Bool = false,
+        log: [String] = [],
+        pending: [String] = []
+    ) {
+        self.identity = identity
+        self.credentials = [
+            VaultCredential(
+                id: VaultCredential.defaultID,
+                label: VaultCredential.defaultLabel,
+                configured: configured,
+                enabled: enabled,
+                fused: fused,
+                log: log,
+                pending: pending
+            )
+        ]
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case identity, credentials
+        case configured, enabled, fused, log, pending
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        identity = try container.decode(VaultIdentity.self, forKey: .identity)
+        if let decoded = try container.decodeIfPresent([VaultCredential].self, forKey: .credentials) {
+            credentials = decoded.isEmpty ? [VaultCredential()] : decoded
+        } else {
+            // 平滑兼容旧版单条目 entries.json 格式。
+            let configured = try container.decodeIfPresent(Bool.self, forKey: .configured) ?? false
+            let enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+            let fused = try container.decodeIfPresent(Bool.self, forKey: .fused) ?? false
+            let log = try container.decodeIfPresent([String].self, forKey: .log) ?? []
+            let pending = try container.decodeIfPresent([String].self, forKey: .pending) ?? []
+            credentials = [
+                VaultCredential(
+                    id: VaultCredential.defaultID,
+                    label: VaultCredential.defaultLabel,
+                    configured: configured,
+                    enabled: enabled,
+                    fused: fused,
+                    log: log,
+                    pending: pending
+                )
+            ]
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(identity, forKey: .identity)
+        try container.encode(credentials, forKey: .credentials)
+    }
+
+    // 应用层聚合状态，供应用导航与向后兼容查询使用。
+    var activeCredentialCount: Int { credentials.filter { $0.enabled && !$0.fused }.count }
+    var fusedCredentialCount: Int { credentials.filter(\.fused).count }
+    var configuredCredentialCount: Int { credentials.filter(\.configured).count }
+    var totalPendingCount: Int { credentials.reduce(0) { $0 + $1.pending.count } }
+
+    var configured: Bool {
+        get { credentials.contains(where: \.configured) }
+        set { if !credentials.isEmpty { credentials[0].configured = newValue } }
+    }
+    var enabled: Bool {
+        get { credentials.contains(where: { $0.enabled && !$0.fused }) }
+        set { if !credentials.isEmpty { credentials[0].enabled = newValue } }
+    }
+    var fused: Bool {
+        get { credentials.contains(where: \.fused) }
+        set { if !credentials.isEmpty { credentials[0].fused = newValue } }
+    }
+    var log: [String] {
+        get { credentials.first?.log ?? [] }
+        set { if !credentials.isEmpty { credentials[0].log = newValue } }
+    }
+    var pending: [String] {
+        get { credentials.flatMap(\.pending) }
+        set { if !credentials.isEmpty { credentials[0].pending = newValue } }
+    }
+
+    func credential(id: String) -> VaultCredential? {
+        credentials.first(where: { $0.id == id })
+    }
+
+    mutating func record(_ text: String, notify: Bool = true) {
+        if credentials.isEmpty { credentials = [VaultCredential()] }
+        credentials[0].record(appName: identity.name, text, notify: notify)
     }
 }
 
@@ -485,6 +656,10 @@ struct VaultStore {
             try JSONDecoder().decode([VaultEntry].self, from: Data(contentsOf: file)) : [VaultEntry(identity: .eastmoney)]
         try ensure(Set(entries.map(\.id)).count == entries.count && entries.first?.identity == .eastmoney, "配置异常")
         for entry in entries {
+            try ensure(!entry.credentials.isEmpty && Set(entry.credentials.map(\.id)).count == entry.credentials.count, "凭据配置异常")
+            for cred in entry.credentials {
+                try cred.validate()
+            }
             if let drillID, entry.identity == fixtureIdentity(drillID) { continue }
             try entry.identity.validate()
         }
@@ -508,23 +683,143 @@ struct VaultStore {
             try save(entries)
         }
     }
-    func put(_ identity: VaultIdentity, bytes: Data) throws {
+    func addCredential(to identity: VaultIdentity, id: String, label: String) throws -> VaultCredential {
+        let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cred = VaultCredential(id: id.trimmingCharacters(in: .whitespacesAndNewlines), label: trimmedLabel)
+        try cred.validate()
         try update(identity) { entry in
-            try VaultKey(identity).put(bytes, replace: entry.configured)
-            entry.configured = true
-            entry.enabled = true
-            entry.fused = false
-            entry.record("已保存并启用，未取用", notify: false)
+            try ensure(!entry.credentials.contains(where: { $0.id == cred.id }), "凭据 ID 已存在")
+            entry.credentials.append(cred)
+        }
+        return cred
+    }
+    func updateCredential(
+        _ identity: VaultIdentity,
+        credentialID: String = VaultCredential.defaultID,
+        _ change: (inout VaultCredential) throws -> Void
+    ) throws {
+        try update(identity) { entry in
+            guard let index = entry.credentials.firstIndex(where: { $0.id == credentialID }) else {
+                throw Failure("凭据已变化")
+            }
+            try change(&entry.credentials[index])
+            try entry.credentials[index].validate()
+        }
+    }
+    func put(_ identity: VaultIdentity, credentialID: String = VaultCredential.defaultID, bytes: Data) throws {
+        try updateCredential(identity, credentialID: credentialID) { cred in
+            try VaultKey(identity, credentialID: credentialID, drillID: drillID).put(bytes, replace: cred.configured)
+            cred.configured = true
+            cred.enabled = true
+            cred.fused = false
+            cred.record(appName: identity.name, "已保存并启用，未取用", notify: false)
+        }
+    }
+    func saveCredential(
+        _ identity: VaultIdentity,
+        credentialID: String,
+        label: String? = nil,
+        passwordBytes: Data? = nil,
+        accountBytes: Data? = nil,
+        clearAccount: Bool = false,
+        noteBytes: Data? = nil,
+        clearNote: Bool = false
+    ) throws {
+        try updateCredential(identity, credentialID: credentialID) { cred in
+            if let label {
+                let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+                try ensure(!trimmed.isEmpty && trimmed.count <= 48, "凭据名称不能为空且不超过 48 个字符")
+                cred.label = trimmed
+            }
+
+            let hasNewPassword = (passwordBytes?.isEmpty == false)
+            if !cred.configured && !hasNewPassword {
+                throw Failure("请先设置解锁密码")
+            }
+
+            if let passwordBytes, !passwordBytes.isEmpty {
+                try VaultKey(identity, credentialID: credentialID, drillID: drillID).put(passwordBytes, replace: cred.configured)
+                cred.configured = true
+                cred.enabled = true
+                cred.fused = false
+            }
+
+            let metaKey = VaultCredentialMetaKey(identity, credentialID: credentialID, drillID: drillID)
+            let updatingAccount = clearAccount || (accountBytes?.isEmpty == false)
+            let updatingNote = clearNote || (noteBytes?.isEmpty == false)
+
+            if updatingAccount || updatingNote {
+                var currentMeta = (try? metaKey.read()) ?? VaultCredentialMeta()
+                if clearAccount {
+                    currentMeta.account = nil
+                } else if let accountBytes, !accountBytes.isEmpty {
+                    currentMeta.account = String(decoding: accountBytes, as: UTF8.self)
+                }
+                if clearNote {
+                    currentMeta.note = nil
+                } else if let noteBytes, !noteBytes.isEmpty {
+                    currentMeta.note = String(decoding: noteBytes, as: UTF8.self)
+                }
+
+                if currentMeta.isEmpty {
+                    try metaKey.remove()
+                    cred.hasAccount = false
+                    cred.hasNote = false
+                } else {
+                    try metaKey.put(currentMeta)
+                    cred.hasAccount = !(currentMeta.account?.isEmpty ?? true)
+                    cred.hasNote = !(currentMeta.note?.isEmpty ?? true)
+                }
+            }
+
+            if hasNewPassword {
+                cred.record(appName: identity.name, "已保存并启用，未取用", notify: false)
+            } else {
+                cred.record(appName: identity.name, "已更新凭据信息，未取用", notify: false)
+            }
+        }
+    }
+    func deleteCredential(_ identity: VaultIdentity, credentialID: String) throws {
+        try locked { entries in
+            guard let appIndex = entries.firstIndex(where: { $0.identity == identity }),
+                  let credIndex = entries[appIndex].credentials.firstIndex(where: { $0.id == credentialID }) else {
+                throw Failure("凭据已变化")
+            }
+            try VaultKey(identity, credentialID: credentialID, drillID: drillID).remove()
+            try VaultCredentialMetaKey(identity, credentialID: credentialID, drillID: drillID).remove()
+            let existing = entries[appIndex].credentials[credIndex]
+            if entries[appIndex].credentials.count == 1 || !existing.pending.isEmpty {
+                entries[appIndex].credentials[credIndex] = VaultCredential(
+                    id: existing.id,
+                    label: existing.label,
+                    pending: existing.pending
+                )
+            } else {
+                entries[appIndex].credentials.remove(at: credIndex)
+            }
+            try save(entries)
         }
     }
     func delete(_ identity: VaultIdentity) throws {
         try locked { entries in
             guard let index = entries.firstIndex(where: { $0.identity == identity }) else { throw Failure("条目已变化") }
-            try VaultKey(identity).remove()
-            if identity == .eastmoney || !entries[index].pending.isEmpty {
+            for cred in entries[index].credentials {
+                try VaultKey(identity, credentialID: cred.id, drillID: drillID).remove()
+                try VaultCredentialMetaKey(identity, credentialID: cred.id, drillID: drillID).remove()
+            }
+            let pendingCreds = entries[index].credentials.compactMap { cred -> VaultCredential? in
+                guard !cred.pending.isEmpty else { return nil }
+                return VaultCredential(id: cred.id, label: cred.label, pending: cred.pending)
+            }
+            if identity == .eastmoney || !pendingCreds.isEmpty {
                 // Pending notices must never prevent revocation, even while offline.
-                entries[index] = VaultEntry(identity: identity, pending: entries[index].pending)
-            } else { entries.remove(at: index) }
+                entries[index] = VaultEntry(
+                    identity: identity,
+                    credentials: pendingCreds.isEmpty ? [VaultCredential()] : pendingCreds
+                )
+            } else {
+                entries.remove(at: index)
+            }
             try save(entries)
         }
     }
@@ -579,9 +874,26 @@ struct VaultStore {
 
 struct VaultKey {
     let identity: VaultIdentity
-    init(_ identity: VaultIdentity) { self.identity = identity }
+    let credentialID: String
+    let drillID: UUID?
+
+    init(_ identity: VaultIdentity, credentialID: String = VaultCredential.defaultID, drillID: UUID? = nil) {
+        self.identity = identity
+        self.credentialID = credentialID
+        self.drillID = drillID
+    }
+
+    var serviceName: String {
+        let prefix = drillID.map { "local.luo.onebox.vault.drill.\($0.uuidString.lowercased())." }
+            ?? "local.luo.onebox.vault."
+        if credentialID == VaultCredential.defaultID {
+            return prefix + identity.id
+        }
+        return prefix + identity.id + "." + credentialID
+    }
+
     func query() throws -> [CFString:Any] {
-        let service = "local.luo.onebox.vault." + identity.id
+        let service = serviceName
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         let account = Data(SHA256.hash(data: try encoder.encode(identity))).base64EncodedString()
@@ -613,5 +925,73 @@ struct VaultKey {
         try checked(SecItemCopyMatching(q as CFDictionary, &item))
         guard let bytes = item as? Data, !bytes.isEmpty else { throw Failure("凭据为空") }
         return bytes
+    }
+}
+
+struct VaultCredentialMetaKey {
+    let identity: VaultIdentity
+    let credentialID: String
+    let drillID: UUID?
+
+    init(_ identity: VaultIdentity, credentialID: String = VaultCredential.defaultID, drillID: UUID? = nil) {
+        self.identity = identity
+        self.credentialID = credentialID
+        self.drillID = drillID
+    }
+
+    var serviceName: String {
+        let prefix = drillID.map { "local.luo.onebox.vault.meta.drill.\($0.uuidString.lowercased())." }
+            ?? "local.luo.onebox.vault.meta."
+        return prefix + identity.id + "." + credentialID
+    }
+
+    func query() throws -> [CFString: Any] {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let account = Data(SHA256.hash(data: try encoder.encode(identity))).base64EncodedString()
+        var keychain: SecKeychain?
+        try checked(SecKeychainOpen(
+            fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Keychains/login.keychain-db").path,
+            &keychain
+        ))
+        guard let keychain else { throw Failure("登录钥匙串不可用") }
+        return [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: serviceName,
+            kSecAttrAccount: account,
+            kSecAttrSynchronizable: false,
+            kSecMatchSearchList: [keychain]
+        ]
+    }
+
+    func put(_ meta: VaultCredentialMeta) throws {
+        var bytes = try JSONEncoder().encode(meta)
+        defer { bytes.resetBytes(in: 0..<bytes.count) }
+        var q = try query()
+        let updateStatus = SecItemUpdate(q as CFDictionary, [kSecValueData: bytes] as CFDictionary)
+        if updateStatus != errSecItemNotFound {
+            return try checked(updateStatus)
+        }
+        q[kSecUseKeychain] = (q.removeValue(forKey: kSecMatchSearchList) as! [SecKeychain])[0]
+        q[kSecValueData] = bytes
+        try checked(SecItemAdd(q as CFDictionary, nil))
+    }
+
+    func remove() throws {
+        let q = try query() as CFDictionary
+        let code = SecItemDelete(q)
+        if code != errSecItemNotFound { try checked(code) }
+    }
+
+    func read() throws -> VaultCredentialMeta? {
+        var q = try query()
+        var item: CFTypeRef?
+        q[kSecReturnData] = true
+        let code = SecItemCopyMatching(q as CFDictionary, &item)
+        if code == errSecItemNotFound { return nil }
+        try checked(code)
+        guard var data = item as? Data, !data.isEmpty else { return nil }
+        defer { data.resetBytes(in: 0..<data.count) }
+        return try JSONDecoder().decode(VaultCredentialMeta.self, from: data)
     }
 }
