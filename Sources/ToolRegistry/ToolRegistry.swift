@@ -247,8 +247,8 @@ public final class ToolRegistry: ObservableObject {
             ),
             ToolDescriptor(
                 id: "computer-manager", name: "电脑管家",
-                desc: "磁盘清理、本机内存查看与防休眠开关", category: .system,
-                keywords: "computer manager dngj dn gj diannao guanjia 电脑 管家 电脑管家 磁盘 清理 空间 内存 防休眠 disk storage cleanup caffeinate fxm",
+                desc: "磁盘清理、本机内存查看、防休眠与凭据管理", category: .system,
+                keywords: "computer manager dngj dn gj diannao guanjia 电脑 管家 电脑管家 磁盘 清理 空间 内存 防休眠 凭据管理 钥匙串 vault disk storage cleanup caffeinate fxm",
                 defaultShortcut: nil, destination: .computerManager, isInstalled: true,
                 iconID: "computer", fgHex: "#d17636", bgHex: "#d176361c",
                 runtimeLabel: "按需扫描", memoryLabel: "按需加载"

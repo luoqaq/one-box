@@ -1,5 +1,10 @@
 import AppKit
 import DiskCleanup
+import OneBoxUI
+
+if CommandLine.arguments.dropFirst().first == "vault" {
+    exit(runVault(Array(CommandLine.arguments.dropFirst(2))))
+}
 
 if CommandLine.arguments.dropFirst().first == "--gui-task" {
     exit(MainActor.assumeIsolated {

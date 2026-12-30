@@ -432,6 +432,7 @@ public struct ComputerManagerWorkbenchView: View {
     enum Section: String, CaseIterable {
         case diskCleanup = "磁盘清理"
         case antiSleep = "防休眠"
+        case credentials = "凭据管理"
     }
 
     @StateObject private var model = DiskCleanupModel()
@@ -464,6 +465,8 @@ public struct ComputerManagerWorkbenchView: View {
                 switch section {
                 case .diskCleanup:
                     diskCleanupContent
+                case .credentials:
+                    VaultTab()
                 case .antiSleep:
                     ScrollView {
                         AntiSleepTab(model: model)

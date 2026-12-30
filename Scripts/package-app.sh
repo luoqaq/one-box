@@ -112,6 +112,20 @@ echo "==> codesign ($CODESIGN_IDENTITY)"
 if [[ -f "$MACOS/CaptionASR" ]]; then
     codesign --force --sign "$CODESIGN_IDENTITY" "$MACOS/CaptionASR"
 fi
+if [[ "$APP_NAME" == OneBox ]]; then
+    FIXTURE="$CONTENTS/Helpers/VaultFixture.app"
+    mkdir -p "$FIXTURE/Contents/MacOS"
+    cat > "$FIXTURE/Contents/Info.plist" <<PLIST
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.onebox.app.VaultFixture</string>
+<key>CFBundleExecutable</key><string>VaultFixture</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>LSUIElement</key><true/>
+</dict></plist>
+PLIST
+    swiftc -sdk "$SDK_ROOT" -O Scripts/VaultFixture.swift -o "$FIXTURE/Contents/MacOS/VaultFixture"
+    codesign --force --options runtime --sign "$CODESIGN_IDENTITY" "$FIXTURE"
+fi
 codesign --force --deep --sign "$CODESIGN_IDENTITY" "$APP_ROOT"
 codesign --verify --verbose "$APP_ROOT" >/dev/null
 
