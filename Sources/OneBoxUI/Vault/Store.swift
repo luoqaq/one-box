@@ -10,10 +10,138 @@ struct Failure: Error {
 func ensure(_ valid: Bool, _ message: String) throws {
     if !valid { throw Failure(message) }
 }
-func checked(_ code: OSStatus) throws {
-    try ensure(code == 0, "钥匙串错误 \(code)")
+func checked(_ code: OSStatus, signing: VaultSigningIdentity = .current()) throws {
+    if code == errSecSuccess { return }
+    if code == errSecAuthFailed {
+        if signing.usesCDHashKeychainPartition {
+            throw Failure("钥匙串授权失效（-25293）：OneBox 已更新或重打包，当前签名与旧钥匙串项不匹配，请在凭据管理中重录密码（非目标客户端密码错误）")
+        }
+        throw Failure("钥匙串授权被拒绝（-25293）：请检查本机登录钥匙串访问权限（非目标客户端密码错误）")
+    }
+    throw Failure("钥匙串错误 \(code)")
 }
 func reason(_ error: Error) -> String { (error as? Failure)?.reason ?? "本机状态异常" }
+
+struct VaultSigningIdentity: Equatable {
+    static let cdHashMismatchWarning = "OneBox 已更新，请重录密码刷新钥匙串授权"
+
+    let cdHash: String?
+    let teamIdentifier: String?
+    let isAppleSigned: Bool
+
+    init(cdHash: String?, teamIdentifier: String?, isAppleSigned: Bool) {
+        let trimmedHash = cdHash?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let trimmedTeam = teamIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.cdHash = (trimmedHash?.isEmpty == false) ? trimmedHash : nil
+        self.teamIdentifier = (trimmedTeam?.isEmpty == false) ? trimmedTeam : nil
+        self.isAppleSigned = isAppleSigned
+    }
+
+    /// 无 Apple Team ID 且非 Apple 锚点签名时，macOS securityd 将 login.keychain-db 项的 ACL 分区绑定到二进制 CDHash。
+    var usesCDHashKeychainPartition: Bool {
+        !isAppleSigned && teamIdentifier == nil
+    }
+
+    static func current() -> VaultSigningIdentity {
+        var selfCode: SecCode?
+        guard SecCodeCopySelf([], &selfCode) == errSecSuccess, let selfCode else {
+            return VaultSigningIdentity(cdHash: nil, teamIdentifier: nil, isAppleSigned: false)
+        }
+        var staticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(selfCode, [], &staticCode) == errSecSuccess, let staticCode else {
+            return VaultSigningIdentity(cdHash: nil, teamIdentifier: nil, isAppleSigned: false)
+        }
+        return from(staticCode: staticCode)
+    }
+
+    static func from(staticCode: SecStaticCode) -> VaultSigningIdentity {
+        var infoRef: CFDictionary?
+        guard SecCodeCopySigningInformation(
+            staticCode,
+            SecCSFlags(rawValue: kSecCSSigningInformation),
+            &infoRef
+        ) == errSecSuccess, let info = infoRef as? [String: Any] else {
+            return VaultSigningIdentity(cdHash: nil, teamIdentifier: nil, isAppleSigned: false)
+        }
+        let cdHash = (info[kSecCodeInfoUnique as String] as? Data)?
+            .map { String(format: "%02x", $0) }
+            .joined()
+        let teamID = info[kSecCodeInfoTeamIdentifier as String] as? String
+        var appleReq: SecRequirement?
+        let isAppleSigned = SecRequirementCreateWithString("anchor apple generic" as CFString, [], &appleReq) == errSecSuccess
+            && appleReq.map { SecStaticCodeCheckValidity(staticCode, [], $0) == errSecSuccess } == true
+        return VaultSigningIdentity(cdHash: cdHash, teamIdentifier: teamID, isAppleSigned: isAppleSigned)
+    }
+}
+
+/// 统一的钥匙串项安全写入逻辑：重录或遇 -25293（ACL 失配）时先删后建，确保以当前构建重建 ACL。
+enum VaultKeychainUpsert {
+    struct Operations {
+        let update: () -> OSStatus
+        let delete: () -> OSStatus
+        let add: () -> OSStatus
+    }
+
+    static func execute(
+        hasValue: Bool,
+        emptyMessage: String,
+        recreate: Bool,
+        signing: VaultSigningIdentity = .current(),
+        ops: Operations
+    ) throws {
+        try ensure(hasValue, emptyMessage)
+        if !recreate {
+            let updateStatus = ops.update()
+            if updateStatus == errSecSuccess { return }
+            if updateStatus != errSecItemNotFound && updateStatus != errSecAuthFailed {
+                try checked(updateStatus, signing: signing)
+            }
+            if updateStatus == errSecAuthFailed {
+                let deleteStatus = ops.delete()
+                if deleteStatus != errSecItemNotFound {
+                    try checked(deleteStatus, signing: signing)
+                }
+            }
+        } else {
+            let deleteStatus = ops.delete()
+            if deleteStatus != errSecItemNotFound {
+                try checked(deleteStatus, signing: signing)
+            }
+        }
+        var addStatus = ops.add()
+        if addStatus == errSecDuplicateItem {
+            let deleteStatus = ops.delete()
+            if deleteStatus != errSecItemNotFound {
+                try checked(deleteStatus, signing: signing)
+            }
+            addStatus = ops.add()
+        }
+        try checked(addStatus, signing: signing)
+    }
+
+    static func putGenericPassword(
+        searchQuery: [CFString: Any],
+        value: Data,
+        emptyMessage: String = "凭据为空",
+        recreate: Bool,
+        signing: VaultSigningIdentity = .current()
+    ) throws {
+        var addQuery = searchQuery
+        addQuery[kSecUseKeychain] = (addQuery.removeValue(forKey: kSecMatchSearchList) as! [SecKeychain])[0]
+        addQuery[kSecValueData] = value
+        try execute(
+            hasValue: !value.isEmpty,
+            emptyMessage: emptyMessage,
+            recreate: recreate,
+            signing: signing,
+            ops: Operations(
+                update: { SecItemUpdate(searchQuery as CFDictionary, [kSecValueData: value] as CFDictionary) },
+                delete: { SecItemDelete(searchQuery as CFDictionary) },
+                add: { SecItemAdd(addQuery as CFDictionary, nil) }
+            )
+        )
+    }
+}
 
 struct WindowRule: Codable, Equatable {
     var subrole = "AXDialog"
@@ -160,6 +288,8 @@ struct VaultCredential: Codable, Identifiable, Equatable {
     var hasNote: Bool = false
     var enabled: Bool = false
     var fused: Bool = false
+    /// 写入密码时当前二进制的公开 CDHash（非敏感信息），用于无 Apple Team ID 签名下提前识别重打包导致的钥匙串 ACL 失配。
+    var binaryCDHash: String? = nil
     var log: [String] = []
     var pending: [String] = []
 
@@ -171,6 +301,7 @@ struct VaultCredential: Codable, Identifiable, Equatable {
         hasNote: Bool = false,
         enabled: Bool = false,
         fused: Bool = false,
+        binaryCDHash: String? = nil,
         log: [String] = [],
         pending: [String] = []
     ) {
@@ -181,8 +312,19 @@ struct VaultCredential: Codable, Identifiable, Equatable {
         self.hasNote = hasNote
         self.enabled = enabled
         self.fused = fused
+        self.binaryCDHash = binaryCDHash
         self.log = log
         self.pending = pending
+    }
+
+    func isKeychainAuthorizationStale(for signing: VaultSigningIdentity = .current()) -> Bool {
+        guard configured, signing.usesCDHashKeychainPartition, let currentHash = signing.cdHash else {
+            return false
+        }
+        guard let storedHash = binaryCDHash?.trimmingCharacters(in: .whitespacesAndNewlines), !storedHash.isEmpty else {
+            return true
+        }
+        return storedHash.lowercased() != currentHash.lowercased()
     }
 
     func validate() throws {
@@ -276,6 +418,10 @@ struct VaultEntry: Codable, Identifiable, Equatable {
     var fusedCredentialCount: Int { credentials.filter(\.fused).count }
     var configuredCredentialCount: Int { credentials.filter(\.configured).count }
     var totalPendingCount: Int { credentials.reduce(0) { $0 + $1.pending.count } }
+
+    func hasStaleKeychainAuthorization(for signing: VaultSigningIdentity = .current()) -> Bool {
+        credentials.contains { $0.isKeychainAuthorizationStale(for: signing) }
+    }
 
     var configured: Bool {
         get { credentials.contains(where: \.configured) }
@@ -379,15 +525,13 @@ struct VaultNotifySecretKey {
     }
 
     func put(_ bytes: Data) throws {
-        try ensure(!bytes.isEmpty, "通知配置为空")
-        var q = try query()
-        let updateStatus = SecItemUpdate(q as CFDictionary, [kSecValueData: bytes] as CFDictionary)
-        if updateStatus != errSecItemNotFound {
-            return try checked(updateStatus)
-        }
-        q[kSecUseKeychain] = (q.removeValue(forKey: kSecMatchSearchList) as! [SecKeychain])[0]
-        q[kSecValueData] = bytes
-        try checked(SecItemAdd(q as CFDictionary, nil))
+        let q = try query()
+        try VaultKeychainUpsert.putGenericPassword(
+            searchQuery: q,
+            value: bytes,
+            emptyMessage: "通知配置为空",
+            recreate: true
+        )
     }
 
     func remove() throws {
@@ -638,7 +782,13 @@ struct VaultNotifier {
 private let fm = FileManager.default
 struct VaultStore {
     let drillID: UUID?
-    static let live = VaultStore(drillID: nil)
+    let signing: VaultSigningIdentity
+    static var live: VaultStore { VaultStore(drillID: nil) }
+
+    init(drillID: UUID? = nil, signing: VaultSigningIdentity = .current()) {
+        self.drillID = drillID
+        self.signing = signing
+    }
     var dir: URL {
         if let drillID { return fm.temporaryDirectory.appendingPathComponent("OneBox-" + drillID.uuidString) }
         return fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/OneBox/Vault")
@@ -707,12 +857,35 @@ struct VaultStore {
         }
     }
     func put(_ identity: VaultIdentity, credentialID: String = VaultCredential.defaultID, bytes: Data) throws {
+        let currentHash = signing.cdHash
         try updateCredential(identity, credentialID: credentialID) { cred in
             try VaultKey(identity, credentialID: credentialID, drillID: drillID).put(bytes, replace: cred.configured)
             cred.configured = true
             cred.enabled = true
             cred.fused = false
+            cred.binaryCDHash = currentHash
             cred.record(appName: identity.name, "已保存并启用，未取用", notify: false)
+        }
+    }
+    func setCredentialEnabled(
+        _ identity: VaultIdentity,
+        credentialID: String = VaultCredential.defaultID,
+        expectedEnabled: Bool,
+        expectedFused: Bool
+    ) throws {
+        let activeSigning = signing
+        try updateCredential(identity, credentialID: credentialID) { current in
+            try ensure(
+                current.configured && current.enabled == expectedEnabled && current.fused == expectedFused,
+                "状态变化，请刷新"
+            )
+            let nextEnabled = !current.enabled
+            if nextEnabled && current.isKeychainAuthorizationStale(for: activeSigning) {
+                throw Failure(VaultSigningIdentity.cdHashMismatchWarning)
+            }
+            current.enabled = nextEnabled
+            current.fused = false
+            current.record(appName: identity.name, current.enabled ? "手动启用" : "手动停用", notify: false)
         }
     }
     func saveCredential(
@@ -725,6 +898,7 @@ struct VaultStore {
         noteBytes: Data? = nil,
         clearNote: Bool = false
     ) throws {
+        let currentHash = signing.cdHash
         try updateCredential(identity, credentialID: credentialID) { cred in
             if let label {
                 let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -742,6 +916,7 @@ struct VaultStore {
                 cred.configured = true
                 cred.enabled = true
                 cred.fused = false
+                cred.binaryCDHash = currentHash
             }
 
             let metaKey = VaultCredentialMetaKey(identity, credentialID: credentialID, drillID: drillID)
@@ -904,14 +1079,13 @@ struct VaultKey {
                 kSecAttrAccount:account, kSecAttrSynchronizable:false, kSecMatchSearchList:[keychain]]
     }
     func put(_ bytes: Data, replace: Bool) throws {
-        var q = try query()
-        if replace {
-            let result = SecItemUpdate(q as CFDictionary, [kSecValueData:bytes] as CFDictionary)
-            if result != errSecItemNotFound { return try checked(result) }
-        }
-        q[kSecUseKeychain] = (q.removeValue(forKey: kSecMatchSearchList) as! [SecKeychain])[0]
-        q[kSecValueData] = bytes
-        try checked(SecItemAdd(q as CFDictionary, nil))
+        let q = try query()
+        try VaultKeychainUpsert.putGenericPassword(
+            searchQuery: q,
+            value: bytes,
+            emptyMessage: "凭据为空",
+            recreate: replace
+        )
     }
     func remove() throws {
         let q = try query() as CFDictionary
@@ -967,14 +1141,13 @@ struct VaultCredentialMetaKey {
     func put(_ meta: VaultCredentialMeta) throws {
         var bytes = try JSONEncoder().encode(meta)
         defer { bytes.resetBytes(in: 0..<bytes.count) }
-        var q = try query()
-        let updateStatus = SecItemUpdate(q as CFDictionary, [kSecValueData: bytes] as CFDictionary)
-        if updateStatus != errSecItemNotFound {
-            return try checked(updateStatus)
-        }
-        q[kSecUseKeychain] = (q.removeValue(forKey: kSecMatchSearchList) as! [SecKeychain])[0]
-        q[kSecValueData] = bytes
-        try checked(SecItemAdd(q as CFDictionary, nil))
+        let q = try query()
+        try VaultKeychainUpsert.putGenericPassword(
+            searchQuery: q,
+            value: bytes,
+            emptyMessage: "凭据元数据为空",
+            recreate: true
+        )
     }
 
     func remove() throws {

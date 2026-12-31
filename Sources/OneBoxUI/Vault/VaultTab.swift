@@ -23,6 +23,7 @@ struct VaultTab: View {
     @State private var copiedTag: String?
 
     private let store = VaultStore.live
+    private let signing: VaultSigningIdentity
     private let previewEntries: [VaultEntry]?
     private let orcaInstalled: Bool
 
@@ -34,9 +35,11 @@ struct VaultTab: View {
         previewExpandNotify: Bool = false,
         previewNotifyConfig: VaultNotifyConfig? = nil,
         previewFeishuStatus: VaultFeishuWebhookStatus = VaultFeishuWebhookStatus(hasWebhookURL: false, hasSecret: false),
+        previewSigning: VaultSigningIdentity? = nil,
         orcaInstalled: Bool = VaultNotifier.isOrcaInstalled
     ) {
         self.previewEntries = previewEntries
+        self.signing = previewSigning ?? (previewEntries == nil ? .current() : VaultSigningIdentity(cdHash: nil, teamIdentifier: nil, isAppleSigned: false))
         self.orcaInstalled = orcaInstalled
         let initialEntries = previewEntries ?? []
         let initialAppID = previewSelected ?? initialEntries.first?.id ?? "eastmoney"
@@ -190,7 +193,8 @@ struct VaultTab: View {
                         VaultAppNavRow(
                             entry: entry,
                             isSelected: selectedEntry?.id == entry.id,
-                            compact: false
+                            compact: false,
+                            signing: signing
                         ) {
                             selectApp(entry)
                         }
@@ -251,7 +255,7 @@ struct VaultTab: View {
         if entries.count == 1 || isNarrow {
             VStack(spacing: 6) {
                 ForEach(entries) { entry in
-                    VaultAppNavRow(entry: entry, isSelected: selectedEntry?.id == entry.id, compact: true) {
+                    VaultAppNavRow(entry: entry, isSelected: selectedEntry?.id == entry.id, compact: true, signing: signing) {
                         selectApp(entry)
                     }
                 }
@@ -262,7 +266,7 @@ struct VaultTab: View {
                 spacing: 8
             ) {
                 ForEach(entries) { entry in
-                    VaultAppNavRow(entry: entry, isSelected: selectedEntry?.id == entry.id, compact: true) {
+                    VaultAppNavRow(entry: entry, isSelected: selectedEntry?.id == entry.id, compact: true, signing: signing) {
                         selectApp(entry)
                     }
                 }
@@ -314,6 +318,9 @@ struct VaultTab: View {
     }
 
     private func appAlertSubtitle(_ entry: VaultEntry) -> String? {
+        if entry.hasStaleKeychainAuthorization(for: signing) {
+            return "需重录密码刷新授权"
+        }
         if entry.fusedCredentialCount > 0 {
             return "\(entry.fusedCredentialCount) 条已熔断"
         }
@@ -331,7 +338,8 @@ struct VaultTab: View {
                 ForEach(entry.credentials) { cred in
                     VaultCredentialPillTab(
                         credential: cred,
-                        isSelected: cred.id == selected.id
+                        isSelected: cred.id == selected.id,
+                        signing: signing
                     ) {
                         selectCredential(cred.id)
                     }
@@ -361,6 +369,52 @@ struct VaultTab: View {
 
                 credentialStatusControl(entry: entry, credential: credential, isNarrow: isNarrow)
                     .fixedSize(horizontal: true, vertical: false)
+            }
+
+            let authStale = credential.isKeychainAuthorizationStale(for: signing)
+            if authStale {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "key.slash.fill")
+                        .font(.system(size: 13))
+                        .foregroundColor(OB.orange)
+                        .padding(.top, 1)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("钥匙串授权需刷新")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(VaultStyle.ink)
+                        Text(VaultSigningIdentity.cdHashMismatchWarning)
+                            .font(.system(size: 11.5))
+                            .foregroundColor(VaultStyle.ink2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    if !showEditor {
+                        VaultCompactActionButton(
+                            title: "重录密码",
+                            tint: VaultStyle.amberButtonFg,
+                            fill: VaultStyle.amberButtonBg
+                        ) {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                editingCredential = true
+                            }
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(VaultStyle.amberSoft)
+                )
+                .overlay(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(OB.orange)
+                        .frame(width: 3)
+                        .padding(.vertical, 8)
+                        .padding(.leading, 4)
+                }
             }
 
             if credential.fused {
@@ -1133,16 +1187,21 @@ struct VaultTab: View {
 
     private func toggleEnabled(entry: VaultEntry, credential: VaultCredential) {
         let identity = entry.identity
-        perform(credential.enabled ? "已停用自动取用" : (credential.fused ? "已解除熔断并启用" : "已启用自动取用")) {
-            try store.updateCredential(identity, credentialID: credential.id) { current in
-                try ensure(
-                    current.configured && current.enabled == credential.enabled && current.fused == credential.fused,
-                    "状态变化，请刷新"
-                )
-                current.enabled.toggle()
-                current.fused = false
-                current.record(appName: identity.name, current.enabled ? "手动启用" : "手动停用", notify: false)
+        let willEnable = !credential.enabled
+        if willEnable && credential.isKeychainAuthorizationStale(for: signing) {
+            withAnimation(.easeInOut(duration: 0.16)) {
+                editingCredential = true
             }
+            feedback = VaultFeedback(message: VaultSigningIdentity.cdHashMismatchWarning, tone: .warn)
+            return
+        }
+        perform(credential.enabled ? "已停用自动取用" : (credential.fused ? "已解除熔断并启用" : "已启用自动取用")) {
+            try store.setCredentialEnabled(
+                identity,
+                credentialID: credential.id,
+                expectedEnabled: credential.enabled,
+                expectedFused: credential.fused
+            )
         }
     }
 
@@ -1321,11 +1380,15 @@ private struct VaultAppNavRow: View {
     let entry: VaultEntry
     let isSelected: Bool
     let compact: Bool
+    var signing: VaultSigningIdentity = .current()
     let action: () -> Void
 
     @State private var hovering = false
 
     private var alertSubtitle: String? {
+        if entry.hasStaleKeychainAuthorization(for: signing) {
+            return "需重录密码"
+        }
         if entry.fusedCredentialCount > 0 {
             return "\(entry.fusedCredentialCount) 条已熔断"
         }
@@ -1336,7 +1399,7 @@ private struct VaultAppNavRow: View {
     }
 
     private var statusDotColor: Color {
-        if entry.fusedCredentialCount > 0 || entry.totalPendingCount > 0 { return OB.orange }
+        if entry.hasStaleKeychainAuthorization(for: signing) || entry.fusedCredentialCount > 0 || entry.totalPendingCount > 0 { return OB.orange }
         if entry.activeCredentialCount > 0 { return OB.green }
         return VaultStyle.ink3.opacity(0.55)
     }
@@ -1399,12 +1462,13 @@ private struct VaultAppNavRow: View {
 private struct VaultCredentialPillTab: View {
     let credential: VaultCredential
     let isSelected: Bool
+    var signing: VaultSigningIdentity = .current()
     let action: () -> Void
 
     @State private var hovering = false
 
     private var dotColor: Color {
-        if credential.fused { return OB.orange }
+        if credential.isKeychainAuthorizationStale(for: signing) || credential.fused { return OB.orange }
         if credential.enabled { return OB.green }
         return VaultStyle.ink3.opacity(0.6)
     }

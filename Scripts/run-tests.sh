@@ -22,6 +22,12 @@ done
 for m in "${MODULES[@]}"; do
     cp -R "$REPO_ROOT/Tests/${m}Tests" "$TEST_ROOT/Tests/${m}Tests"
 done
+# Vault 核心逻辑（Store/Target/CLI/Session/Drill）不依赖 SwiftUI，可与全仓测试一同在默认 SDK 下运行 VaultTests。
+mkdir -p "$TEST_ROOT/Sources/OneBoxUI/Vault"
+for f in CLI.swift Drill.swift Session.swift Store.swift Target.swift; do
+    cp "$REPO_ROOT/Sources/OneBoxUI/Vault/$f" "$TEST_ROOT/Sources/OneBoxUI/Vault/$f"
+done
+cp -R "$REPO_ROOT/Tests/VaultTests" "$TEST_ROOT/Tests/VaultTests"
 
 cat > "$TEST_ROOT/Package.swift" <<'EOF'
 // swift-tools-version:6.0
@@ -44,6 +50,7 @@ let package = Package(
         .target(name: "Annotation"),
         .target(name: "ScreenCapture", dependencies: ["Annotation", "ClipboardHistory"]),
         .target(name: "ColorPicker"),
+        .target(name: "OneBoxUI"),
         .testTarget(name: "HotKeysTests", dependencies: ["HotKeys", "ToolRegistry"]),
         .testTarget(name: "DiskCleanupTests", dependencies: ["DiskCleanup"]),
         .testTarget(name: "ToolRegistryTests", dependencies: ["ToolRegistry"]),
@@ -53,6 +60,7 @@ let package = Package(
         .testTarget(name: "AnnotationTests", dependencies: ["Annotation"]),
         .testTarget(name: "ScreenCaptureTests", dependencies: ["ScreenCapture"]),
         .testTarget(name: "ColorPickerTests", dependencies: ["ColorPicker"]),
+        .testTarget(name: "VaultTests", dependencies: ["OneBoxUI"]),
     ],
     swiftLanguageModes: [.v5]
 )

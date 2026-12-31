@@ -554,4 +554,483 @@ struct VaultTests {
         let suggestedChinese = VaultIdentityHelper.suggestedCredentialID(label: "信用账户", existingIDs: ["default", "cred"])
         #expect(suggestedChinese == "cred-2")
     }
+
+    // MARK: - 6. 东财离线登录弹窗匹配、风控拦截与双弹窗保护
+
+    private func makeEastmoneyUnlockNodes() -> [VaultNodeSnapshot] {
+        [
+            VaultNodeSnapshot(role: "AXWindow", subrole: "AXDialog", title: "交易解锁", index: 0),
+            VaultNodeSnapshot(role: "AXStaticText", staticTextValue: "锁定账户：", parentRole: "AXWindow", index: 1),
+            VaultNodeSnapshot(role: "AXStaticText", staticTextValue: "交易密码：", parentRole: "AXWindow", index: 2),
+            VaultNodeSnapshot(role: "AXTextField", subrole: "AXSecureTextField", valueSettable: true, parentRole: "AXWindow", index: 3),
+            VaultNodeSnapshot(role: "AXButton", title: "解锁", enabled: true, parentRole: "AXWindow", index: 4),
+        ]
+    }
+
+    private func makeEastmoneyLoginNodes(
+        accountFilled: Bool = true,
+        comboHasChildTextField: Bool = false,
+        passwordSettable: Bool = true,
+        passwordPlaceholder: String? = "交易密码",
+        loginEnabled: Bool = true,
+        extraNodes: [VaultNodeSnapshot] = []
+    ) -> [VaultNodeSnapshot] {
+        var nodes: [VaultNodeSnapshot] = [
+            VaultNodeSnapshot(role: "AXWindow", subrole: "AXDialog", title: "Dialog", index: 0),
+            VaultNodeSnapshot(role: "AXCheckBox", title: "记住账号", enabled: true, parentRole: "AXWindow", index: 1),
+            VaultNodeSnapshot(
+                role: "AXComboBox",
+                hasNonEmptyValue: accountFilled && !comboHasChildTextField,
+                parentRole: "AXWindow",
+                index: 2
+            ),
+        ]
+        var nextIndex = 3
+        if comboHasChildTextField {
+            nodes.append(VaultNodeSnapshot(
+                role: "AXTextField",
+                hasNonEmptyValue: accountFilled,
+                parentRole: "AXComboBox",
+                index: nextIndex
+            ))
+            nextIndex += 1
+        }
+        nodes.append(VaultNodeSnapshot(
+            role: "AXTextField",
+            subrole: "AXSecureTextField",
+            roleDescription: "secure text field",
+            placeholderText: passwordPlaceholder,
+            valueSettable: passwordSettable,
+            parentRole: "AXWindow",
+            index: nextIndex
+        ))
+        nextIndex += 1
+        nodes.append(VaultNodeSnapshot(
+            role: "AXButton",
+            title: "登录",
+            enabled: loginEnabled,
+            parentRole: "AXWindow",
+            index: nextIndex
+        ))
+        nextIndex += 1
+        nodes.append(VaultNodeSnapshot(
+            role: "AXButton",
+            subrole: "AXCloseButton",
+            enabled: true,
+            parentRole: "AXWindow",
+            index: nextIndex
+        ))
+        nextIndex += 1
+        for extra in extraNodes {
+            nodes.append(VaultNodeSnapshot(
+                role: extra.role,
+                subrole: extra.subrole,
+                roleDescription: extra.roleDescription,
+                title: extra.title,
+                staticTextValue: extra.staticTextValue,
+                descriptionText: extra.descriptionText,
+                placeholderText: extra.placeholderText,
+                helpText: extra.helpText,
+                enabled: extra.enabled,
+                valueSettable: extra.valueSettable,
+                hasNonEmptyValue: extra.hasNonEmptyValue,
+                parentRole: extra.parentRole,
+                index: nextIndex
+            ))
+            nextIndex += 1
+        }
+        return nodes
+    }
+
+    @Test("东财交易锁解锁框与离线登录弹窗严格并存且互不误判")
+    func eastmoneyUnlockAndOfflineLoginDialogMatching() throws {
+        let rule = VaultIdentity.eastmoney.windowRule
+
+        // 现有交易锁解锁框继续匹配 .unlock
+        let unlockMatch = try VaultDialogMatcher.match(nodes: makeEastmoneyUnlockNodes(), rule: rule, preset: true)
+        #expect(unlockMatch.mode == .unlock)
+        #expect(unlockMatch.fieldIndex == 3)
+        #expect(unlockMatch.buttonIndex == 4)
+        #expect(unlockMatch.submitButtonTitle == "解锁")
+
+        // 离线登录弹窗（叶子 AXComboBox）匹配 .login
+        let loginMatch = try VaultDialogMatcher.match(nodes: makeEastmoneyLoginNodes(), rule: rule, preset: true)
+        #expect(loginMatch.mode == .login)
+        #expect(loginMatch.fieldIndex == 3)
+        #expect(loginMatch.buttonIndex == 4)
+        #expect(loginMatch.submitButtonTitle == "登录")
+
+        // 离线登录弹窗（AXComboBox 内含子 AXTextField）同样安全匹配 .login
+        let nestedComboMatch = try VaultDialogMatcher.match(
+            nodes: makeEastmoneyLoginNodes(comboHasChildTextField: true),
+            rule: rule,
+            preset: true
+        )
+        #expect(nestedComboMatch.mode == .login)
+        #expect(nestedComboMatch.fieldIndex == 4)
+        #expect(nestedComboMatch.buttonIndex == 5)
+
+        // 非预置应用不允许走东财离线登录路径
+        #expect(throws: Failure.self) {
+            _ = try VaultDialogMatcher.match(nodes: makeEastmoneyLoginNodes(), rule: rule, preset: false)
+        }
+    }
+
+    @Test("离线登录弹窗出现验证码、短信动态码、二次验证、额外输入框或未预填账号时严格拦截")
+    func offlineLoginRejectsRiskControlsAndInvalidShapes() {
+        let rule = VaultIdentity.eastmoney.windowRule
+
+        let riskExtras: [VaultNodeSnapshot] = [
+            VaultNodeSnapshot(role: "AXStaticText", staticTextValue: "图形验证码", parentRole: "AXWindow", index: 0),
+            VaultNodeSnapshot(role: "AXButton", title: "获取验证码", enabled: true, parentRole: "AXWindow", index: 0),
+            VaultNodeSnapshot(role: "AXStaticText", staticTextValue: "短信动态码", parentRole: "AXWindow", index: 0),
+            VaultNodeSnapshot(role: "AXStaticText", staticTextValue: "请输入二次验证码", parentRole: "AXWindow", index: 0),
+            VaultNodeSnapshot(role: "AXStaticText", staticTextValue: "CAPTCHA", parentRole: "AXWindow", index: 0),
+            VaultNodeSnapshot(role: "AXStaticText", staticTextValue: "您已离线，请退出重新登录", parentRole: "AXWindow", index: 0),
+        ]
+        for extra in riskExtras {
+            #expect(throws: Failure.self) {
+                _ = try VaultDialogMatcher.match(
+                    nodes: makeEastmoneyLoginNodes(extraNodes: [extra]),
+                    rule: rule,
+                    preset: true
+                )
+            }
+        }
+
+        // 额外普通文本输入框（例如无标签验证码输入框）
+        let extraPlainField = VaultNodeSnapshot(role: "AXTextField", valueSettable: true, parentRole: "AXWindow", index: 0)
+        #expect(throws: Failure.self) {
+            _ = try VaultDialogMatcher.match(
+                nodes: makeEastmoneyLoginNodes(extraNodes: [extraPlainField]),
+                rule: rule,
+                preset: true
+            )
+        }
+
+        // 账号未预填
+        #expect(throws: Failure.self) {
+            _ = try VaultDialogMatcher.match(
+                nodes: makeEastmoneyLoginNodes(accountFilled: false),
+                rule: rule,
+                preset: true
+            )
+        }
+
+        // 密码框不可写 / 缺少交易密码标识 / 登录按钮禁用 / 嵌套 Sheet
+        #expect(throws: Failure.self) {
+            _ = try VaultDialogMatcher.match(
+                nodes: makeEastmoneyLoginNodes(passwordSettable: false),
+                rule: rule,
+                preset: true
+            )
+        }
+        #expect(throws: Failure.self) {
+            _ = try VaultDialogMatcher.match(
+                nodes: makeEastmoneyLoginNodes(passwordPlaceholder: "其他密码"),
+                rule: rule,
+                preset: true
+            )
+        }
+        #expect(throws: Failure.self) {
+            _ = try VaultDialogMatcher.match(
+                nodes: makeEastmoneyLoginNodes(loginEnabled: false),
+                rule: rule,
+                preset: true
+            )
+        }
+        let nestedAlert = VaultNodeSnapshot(role: "AXSheet", subrole: "AXDialog", parentRole: "AXWindow", index: 0)
+        #expect(throws: Failure.self) {
+            _ = try VaultDialogMatcher.match(
+                nodes: makeEastmoneyLoginNodes(extraNodes: [nestedAlert]),
+                rule: rule,
+                preset: true
+            )
+        }
+    }
+
+    @Test("双弹窗（离线 Form + 登录 Dialog）与异常提示窗严格拦截")
+    func selectDialogWindowRejectsDualDialogsAndOfflineForm() throws {
+        let rule = VaultIdentity.eastmoney.windowRule
+
+        // 正常：主窗 + 唯一登录弹窗
+        let normal = [
+            VaultWindowSummary(subrole: "AXStandardWindow", title: "", index: 0),
+            VaultWindowSummary(subrole: "AXDialog", title: "Dialog", index: 1),
+        ]
+        #expect(try VaultDialogMatcher.selectDialogWindow(from: normal, rule: rule, preset: true) == 1)
+
+        // 双 AXDialog（离线小框 + 登录框）
+        let dualDialogs = [
+            VaultWindowSummary(subrole: "AXStandardWindow", title: "", index: 0),
+            VaultWindowSummary(subrole: "AXDialog", title: "Form", index: 1),
+            VaultWindowSummary(subrole: "AXDialog", title: "Dialog", index: 2),
+        ]
+        #expect(throws: Failure.self) {
+            _ = try VaultDialogMatcher.selectDialogWindow(from: dualDialogs, rule: rule, preset: true)
+        }
+
+        // 登录框 + 非标准悬浮离线提示框
+        let floatingOffline = [
+            VaultWindowSummary(subrole: "AXStandardWindow", title: "", index: 0),
+            VaultWindowSummary(subrole: "AXFloatingWindow", title: "Form", index: 1),
+            VaultWindowSummary(subrole: "AXDialog", title: "Dialog", index: 2),
+        ]
+        #expect(throws: Failure.self) {
+            _ = try VaultDialogMatcher.selectDialogWindow(from: floatingOffline, rule: rule, preset: true)
+        }
+
+        // 登录框 + 标准窗子角色但标题为 Form 的离线提示框
+        let standardForm = [
+            VaultWindowSummary(subrole: "AXStandardWindow", title: "", index: 0),
+            VaultWindowSummary(subrole: "AXStandardWindow", title: "Form", index: 1),
+            VaultWindowSummary(subrole: "AXDialog", title: "Dialog", index: 2),
+        ]
+        #expect(throws: Failure.self) {
+            _ = try VaultDialogMatcher.selectDialogWindow(from: standardForm, rule: rule, preset: true)
+        }
+    }
+
+    @Test("登录模式仅认可登录弹窗关闭且无错误弹窗，同时避免交易页冻结资金误报")
+    func loginModeRequiresDialogCloseAndTradingPageFrozenColumnNotWarning() throws {
+        // 登录模式禁止原位完成，必须等待原弹窗连续 5 轮关闭
+        var loginTracker = VaultUnlockPollTracker(preset: true, allowInPlace: false)
+        let clearedProbe = VaultWindowProbe(
+            childCount: 165,
+            matchedLabels: [],
+            hasSecureField: false,
+            hasSubmitButton: false,
+            page: tradingPage
+        )
+        for _ in 0..<8 {
+            let outcome = try loginTracker.record(
+                containsOriginalWindow: true,
+                otherWindowsAllStandard: true,
+                hasAnyWindow: true,
+                originalWindowProbe: clearedProbe
+            )
+            #expect(outcome == .pending)
+            #expect(loginTracker.inPlaceClearedCount == 0)
+        }
+
+        for i in 1...5 {
+            let outcome = try loginTracker.record(
+                containsOriginalWindow: false,
+                otherWindowsAllStandard: true,
+                hasAnyWindow: true,
+                originalWindowProbe: nil
+            )
+            #expect(outcome == (i < 5 ? .pending : .completed(.closed)))
+        }
+
+        // 登录提交后若弹出错误对话框或验证码提示，立即抛错
+        var errorTracker = VaultUnlockPollTracker(preset: true, allowInPlace: false)
+        #expect(throws: Failure.self) {
+            _ = try errorTracker.record(
+                containsOriginalWindow: false,
+                otherWindowsAllStandard: false,
+                hasAnyWindow: true,
+                originalWindowProbe: nil
+            )
+        }
+
+        // 正常交易页出现“冻结资金/冻结数量”不应被误判为异常警告
+        var normalTrade = tradingPage
+        normalTrade.observe(role: "AXStaticText", subrole: nil, text: "冻结资金")
+        normalTrade.observe(role: "AXStaticText", subrole: nil, text: "冻结数量")
+        #expect(!normalTrade.hasWarning)
+
+        // 真正的账户冻结/离线提示必须被拦截
+        var frozenAccount = tradingPage
+        frozenAccount.observe(role: "AXStaticText", subrole: nil, text: "账户冻结，无法登录")
+        #expect(frozenAccount.hasWarning)
+    }
+
+    // MARK: - 7. 自签证书 CDHash 失配检测、先删后建与 -25293 错误细化
+
+    @Test("自签构建 CDHash 失配在 status、dry-run、解除熔断与真实解锁中提前拦截，Apple Team 签名不受影响")
+    func cdHashMismatchDetectedAcrossAllPaths() throws {
+        let oldSelfSigned = VaultSigningIdentity(
+            cdHash: "9fc56cd0ca2698b0cc31288bf2ecbf032e6f8f3d",
+            teamIdentifier: nil,
+            isAppleSigned: false
+        )
+        let newSelfSigned = VaultSigningIdentity(
+            cdHash: "d21d21c6a34832e3c2217aa0dc8d057142fddab8",
+            teamIdentifier: nil,
+            isAppleSigned: false
+        )
+        let appleTeamSigned = VaultSigningIdentity(
+            cdHash: "d21d21c6a34832e3c2217aa0dc8d057142fddab8",
+            teamIdentifier: "TEAM123456",
+            isAppleSigned: true
+        )
+
+        let credWithOldHash = VaultCredential(
+            configured: true,
+            enabled: false,
+            fused: true,
+            binaryCDHash: oldSelfSigned.cdHash
+        )
+        let legacyCredWithoutHash = VaultCredential(configured: true, enabled: true, fused: false, binaryCDHash: nil)
+        let unconfiguredCred = VaultCredential(configured: false, enabled: false, fused: false, binaryCDHash: nil)
+
+        #expect(!credWithOldHash.isKeychainAuthorizationStale(for: oldSelfSigned))
+        #expect(credWithOldHash.isKeychainAuthorizationStale(for: newSelfSigned))
+        #expect(!credWithOldHash.isKeychainAuthorizationStale(for: appleTeamSigned))
+        #expect(legacyCredWithoutHash.isKeychainAuthorizationStale(for: newSelfSigned))
+        #expect(!legacyCredWithoutHash.isKeychainAuthorizationStale(for: appleTeamSigned))
+        #expect(!unconfiguredCred.isKeychainAuthorizationStale(for: newSelfSigned))
+
+        // 使用隔离目录验证 statusJSON / dry-run / setCredentialEnabled / unlock 真实路径（不触碰真实钥匙串）
+        let drillUUID = UUID()
+        let fixture = fixtureIdentity(drillUUID)
+        let store = VaultStore(drillID: drillUUID, signing: newSelfSigned)
+        defer { try? FileManager.default.removeItem(at: store.dir) }
+
+        try store.add(fixture)
+        try store.updateCredential(fixture, credentialID: VaultCredential.defaultID) { cred in
+            cred.configured = true
+            cred.enabled = false
+            cred.fused = true
+            cred.binaryCDHash = oldSelfSigned.cdHash
+        }
+
+        // 1) status --json 暴露 keychainAuthStale=true 与明确提示，且保留原有标志字段
+        let appData = try store.statusJSON(id: fixture.id)
+        let appJSON = try #require(try JSONSerialization.jsonObject(with: appData) as? [String: Any])
+        #expect(appJSON["keychainAuthStale"] as? Bool == true)
+        #expect(appJSON["authWarning"] as? String == VaultSigningIdentity.cdHashMismatchWarning)
+        #expect(appJSON["configured"] as? Bool == true)
+
+        let credData = try store.statusJSON(id: fixture.id, credentialID: VaultCredential.defaultID)
+        let credJSON = try #require(try JSONSerialization.jsonObject(with: credData) as? [String: Any])
+        #expect(credJSON["keychainAuthStale"] as? Bool == true)
+        #expect(credJSON["authWarning"] as? String == VaultSigningIdentity.cdHashMismatchWarning)
+
+        // 2) --dry-run 提前报错，拒绝假绿
+        do {
+            _ = try store.unlock(id: fixture.id, caller: "eastmoney", purpose: "查询持仓", dry: true)
+            Issue.record("CDHash 失配时 --dry-run 必须失败")
+        } catch {
+            #expect(reason(error) == VaultSigningIdentity.cdHashMismatchWarning)
+        }
+
+        // 3) 解除熔断 / 重新启用被拦截，提示重录密码
+        do {
+            try store.setCredentialEnabled(fixture, credentialID: VaultCredential.defaultID, expectedEnabled: false, expectedFused: true)
+            Issue.record("CDHash 失配时不应允许仅解除熔断")
+        } catch {
+            #expect(reason(error) == VaultSigningIdentity.cdHashMismatchWarning)
+        }
+
+        // 4) 即使条目此前处于启用态，真实解锁也在触碰目标/钥匙串前拦截并熔断，记录清晰提示；停用仍被允许
+        try store.updateCredential(fixture, credentialID: VaultCredential.defaultID) { cred in
+            cred.enabled = true
+            cred.fused = false
+        }
+        try store.setCredentialEnabled(fixture, credentialID: VaultCredential.defaultID, expectedEnabled: true, expectedFused: false)
+        try store.updateCredential(fixture, credentialID: VaultCredential.defaultID) { cred in
+            cred.enabled = true
+            cred.fused = false
+        }
+        let exitCode = try store.unlock(id: fixture.id, caller: "eastmoney", purpose: "查询持仓", dry: false)
+        #expect(exitCode == 2)
+        let updated = try store.locked { $0.first(where: { $0.id == fixture.id })?.credentials.first }
+        #expect(updated?.fused == true)
+        #expect(updated?.enabled == false)
+        #expect(updated?.log.last?.contains(VaultSigningIdentity.cdHashMismatchWarning) == true)
+    }
+
+    @Test("Keychain 写入在重录或遇 -25293 时先删后建，空值不删除旧项，-25293 文案区分重打包授权与客户端错误")
+    func keychainUpsertRecreatesOnReplaceOrAuthFailedAndFormatsError() throws {
+        let selfSigned = VaultSigningIdentity(cdHash: "d21d21c6", teamIdentifier: nil, isAppleSigned: false)
+        let teamSigned = VaultSigningIdentity(cdHash: "d21d21c6", teamIdentifier: "ABCDE12345", isAppleSigned: true)
+
+        // 1) recreate = true（重录路径）：直接先删后建，不走 SecItemUpdate
+        var events: [String] = []
+        try VaultKeychainUpsert.execute(
+            hasValue: true,
+            emptyMessage: "凭据为空",
+            recreate: true,
+            signing: selfSigned,
+            ops: .init(
+                update: { events.append("update"); return errSecSuccess },
+                delete: { events.append("delete"); return errSecSuccess },
+                add: { events.append("add"); return errSecSuccess }
+            )
+        )
+        #expect(events == ["delete", "add"])
+
+        // 2) recreate = false 且 update 返回 -25293：自动降级为 delete + add 重建 ACL
+        events.removeAll()
+        try VaultKeychainUpsert.execute(
+            hasValue: true,
+            emptyMessage: "凭据为空",
+            recreate: false,
+            signing: selfSigned,
+            ops: .init(
+                update: { events.append("update"); return errSecAuthFailed },
+                delete: { events.append("delete"); return errSecSuccess },
+                add: { events.append("add"); return errSecSuccess }
+            )
+        )
+        #expect(events == ["update", "delete", "add"])
+
+        // 3) add 遭遇 errSecDuplicateItem：删旧后重加
+        events.removeAll()
+        var addCalls = 0
+        try VaultKeychainUpsert.execute(
+            hasValue: true,
+            emptyMessage: "凭据为空",
+            recreate: false,
+            signing: selfSigned,
+            ops: .init(
+                update: { events.append("update"); return errSecItemNotFound },
+                delete: { events.append("delete"); return errSecSuccess },
+                add: {
+                    events.append("add")
+                    addCalls += 1
+                    return addCalls == 1 ? errSecDuplicateItem : errSecSuccess
+                }
+            )
+        )
+        #expect(events == ["update", "add", "delete", "add"])
+
+        // 4) 空值保护：抛错且不触发删除
+        events.removeAll()
+        #expect(throws: Failure.self) {
+            try VaultKeychainUpsert.execute(
+                hasValue: false,
+                emptyMessage: "凭据为空",
+                recreate: true,
+                signing: selfSigned,
+                ops: .init(
+                    update: { events.append("update"); return errSecSuccess },
+                    delete: { events.append("delete"); return errSecSuccess },
+                    add: { events.append("add"); return errSecSuccess }
+                )
+            )
+        }
+        #expect(events.isEmpty)
+
+        // 5) -25293 错误提示细化
+        do {
+            try checked(errSecAuthFailed, signing: selfSigned)
+            Issue.record("预期抛出 -25293 错误")
+        } catch {
+            let msg = reason(error)
+            #expect(msg.contains("-25293"))
+            #expect(msg.contains("重打包"))
+            #expect(msg.contains("非目标客户端密码错误"))
+        }
+        do {
+            try checked(errSecAuthFailed, signing: teamSigned)
+            Issue.record("预期抛出 -25293 错误")
+        } catch {
+            let msg = reason(error)
+            #expect(msg.contains("-25293"))
+            #expect(msg.contains("非目标客户端密码错误"))
+        }
+    }
 }

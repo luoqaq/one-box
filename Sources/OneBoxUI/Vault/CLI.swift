@@ -78,7 +78,7 @@ extension VaultStore {
 
     func unlock(id: String, credentialID: String? = nil, caller: String, purpose: String, dry: Bool) throws -> Int32 {
         let source = ["Agent","脚本","珍珠","Orca","orca","本人","eastmoney","隔离演练"].contains(caller) ? caller : "其他来源（脱敏）"
-        let goal = ["读取持仓","查询持仓","查询资金","查询委托","查询成交","隔离演练","状态检查","应用解锁"].contains(purpose) ? purpose : "其他用途（脱敏）"
+        let goal = ["读取持仓","查询持仓","查询资金","查询委托","查询成交","隔离演练","状态检查","应用解锁","应用登录","重新登录"].contains(purpose) ? purpose : "其他用途（脱敏）"
         let prefix = "来源：\(source) 目的：\(goal) 结果："
         var resolvedAppID = ""
         var resolvedCredID = ""
@@ -90,9 +90,11 @@ extension VaultStore {
             resolvedCredID = credID
             if let drillID { try ensure(identity == fixtureIdentity(drillID), "演练身份不符") }
             if dry {
-                _ = try VaultTarget(identity, test: false)
                 let cred = entries[appIndex].credentials[credIndex]
-                print("匹配解锁框，未取用。凭据=\(cred.id) 启用=\(cred.enabled) 熔断=\(cred.fused)")
+                try ensure(!cred.isKeychainAuthorizationStale(for: signing), VaultSigningIdentity.cdHashMismatchWarning)
+                let target = try VaultTarget(identity, test: false)
+                let dialogLabel = target.mode == .login ? "登录框" : "解锁框"
+                print("匹配\(dialogLabel)，未取用。凭据=\(cred.id) 启用=\(cred.enabled) 熔断=\(cred.fused)")
                 return 0
             }
             var result: String, code: Int32 = 2
@@ -108,11 +110,19 @@ extension VaultStore {
                 try save(entries)
                 entries[appIndex].credentials[credIndex] = original
                 do {
+                    try ensure(!currentCred.isKeychainAuthorizationStale(for: signing), VaultSigningIdentity.cdHashMismatchWarning)
                     let target = try VaultTarget(identity, test: drillID != nil)
                     let completion = try target.submit(VaultKey(identity, credentialID: credID, drillID: drillID))
                     entries[appIndex].credentials[credIndex].enabled = true
                     entries[appIndex].credentials[credIndex].fused = false
-                    result = completion == .inPlace ? "已原位解锁" : "解锁框已关闭"
+                    switch (target.mode, completion) {
+                    case (.login, _):
+                        result = "登录框已关闭"
+                    case (.unlock, .inPlace):
+                        result = "已原位解锁"
+                    case (.unlock, .closed):
+                        result = "解锁框已关闭"
+                    }
                     code = 0
                 } catch { result = reason(error) + "，已停用并熔断" }
             }
@@ -126,14 +136,33 @@ extension VaultStore {
         }
         return status
     }
+
+    func statusJSON(id: String, credentialID: String? = nil) throws -> Data {
+        let locator = try VaultTargetLocator.parse(id: id, credential: credentialID)
+        let activeSigning = signing
+        return try locked { entries in
+            guard let entry = entries.first(where: { $0.id == locator.appID }) else {
+                throw Failure("条目不存在")
+            }
+            if let credID = locator.credentialID {
+                guard let cred = entry.credential(id: credID) else {
+                    throw Failure("凭据不存在")
+                }
+                return try JSONEncoder().encode(CredentialStatusSummary(entry: entry, credential: cred, signing: activeSigning))
+            }
+            return try JSONEncoder().encode(AppSummary(entry, signing: activeSigning))
+        }
+    }
 }
 
-private struct CredentialSummary: Encodable {
+struct CredentialSummary: Encodable {
     let id, label: String
     let configured, hasAccount, hasNote, enabled, fused: Bool
+    let keychainAuthStale: Bool
+    let authWarning: String?
     let pending: Int
 
-    init(_ cred: VaultCredential) {
+    init(_ cred: VaultCredential, signing: VaultSigningIdentity = .current()) {
         id = cred.id
         label = cred.label
         configured = cred.configured
@@ -141,16 +170,21 @@ private struct CredentialSummary: Encodable {
         hasNote = cred.hasNote
         enabled = cred.enabled
         fused = cred.fused
+        let stale = cred.isKeychainAuthorizationStale(for: signing)
+        keychainAuthStale = stale
+        authWarning = stale ? VaultSigningIdentity.cdHashMismatchWarning : nil
         pending = cred.pending.count
     }
 }
 
-private struct CredentialStatusSummary: Encodable {
+struct CredentialStatusSummary: Encodable {
     let appId, appName, id, label: String
     let configured, hasAccount, hasNote, enabled, fused: Bool
+    let keychainAuthStale: Bool
+    let authWarning: String?
     let pending: Int
 
-    init(entry: VaultEntry, credential: VaultCredential) {
+    init(entry: VaultEntry, credential: VaultCredential, signing: VaultSigningIdentity = .current()) {
         appId = entry.id
         appName = entry.identity.name
         id = credential.id
@@ -160,24 +194,32 @@ private struct CredentialStatusSummary: Encodable {
         hasNote = credential.hasNote
         enabled = credential.enabled
         fused = credential.fused
+        let stale = credential.isKeychainAuthorizationStale(for: signing)
+        keychainAuthStale = stale
+        authWarning = stale ? VaultSigningIdentity.cdHashMismatchWarning : nil
         pending = credential.pending.count
     }
 }
 
-private struct AppSummary: Encodable {
+struct AppSummary: Encodable {
     let id, name: String
     let configured, enabled, fused: Bool
+    let keychainAuthStale: Bool
+    let authWarning: String?
     let pending: Int
     let credentials: [CredentialSummary]
 
-    init(_ entry: VaultEntry) {
+    init(_ entry: VaultEntry, signing: VaultSigningIdentity = .current()) {
         id = entry.id
         name = entry.identity.name
         configured = entry.configured
         enabled = entry.enabled
         fused = entry.fused
+        let stale = entry.hasStaleKeychainAuthorization(for: signing)
+        keychainAuthStale = stale
+        authWarning = stale ? VaultSigningIdentity.cdHashMismatchWarning : nil
         pending = entry.totalPendingCount
-        credentials = entry.credentials.map(CredentialSummary.init)
+        credentials = entry.credentials.map { CredentialSummary($0, signing: signing) }
     }
 }
 
@@ -207,23 +249,12 @@ public func runVault(_ args: [String]) -> Int32 {
         let keys = Set(options.keys)
         switch command {
         case "list" where keys == ["--json"]:
-            let rows = try store.locked { $0.map(AppSummary.init) }
+            let activeSigning = store.signing
+            let rows = try store.locked { $0.map { AppSummary($0, signing: activeSigning) } }
             let data = try JSONEncoder().encode(rows)
             print(String(decoding: data, as: UTF8.self))
         case "status" where keys == ["--json","--id"] || keys == ["--json","--id","--credential"]:
-            let locator = try VaultTargetLocator.parse(id: id, credential: credential)
-            let data: Data = try store.locked { entries in
-                guard let entry = entries.first(where: { $0.id == locator.appID }) else {
-                    throw Failure("条目不存在")
-                }
-                if let credID = locator.credentialID {
-                    guard let cred = entry.credential(id: credID) else {
-                        throw Failure("凭据不存在")
-                    }
-                    return try JSONEncoder().encode(CredentialStatusSummary(entry: entry, credential: cred))
-                }
-                return try JSONEncoder().encode(AppSummary(entry))
-            }
+            let data = try store.statusJSON(id: id, credentialID: credential)
             print(String(decoding: data, as: UTF8.self))
         case "test-notify" where keys == ["--id"] || keys == ["--id","--credential"]:
             try ensure(try store.notify(id, credentialID: credential, test: true), "通知待补投")

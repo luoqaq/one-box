@@ -56,6 +56,7 @@ struct VaultPageEvidence: Equatable {
         if role == "AXStaticText" && !value.isEmpty { hasText = true }
         if role == "AXStaticText" || role == "AXWindow" {
             if ["错误", "失败", "异常", "重试", "有误", "不正确", "不匹配", "超时", "请稍候", "请重试", "已锁定", "被锁定", "警告", "无法解锁",
+                "无法登录", "登录失败", "验证码", "动态码", "二次验证", "您已离线", "退出重新登录", "账户冻结", "账号冻结",
                 "error", "failed", "incorrect", "invalid", "try again"].contains(where: value.localizedCaseInsensitiveContains) {
                 hasWarning = true
             }
@@ -108,15 +109,243 @@ enum VaultPollOutcome: Equatable {
     case completed(VaultUnlockCompletion)
 }
 
-/// 提交解锁后的纯轮询判据状态机：同时支持「原窗口关闭」与「原窗口原位切页（解锁特征全部消失）」。
+enum VaultDialogMode: Equatable {
+    case unlock
+    case login
+}
+
+struct VaultWindowSummary: Equatable {
+    let subrole: String?
+    let title: String?
+    let index: Int
+}
+
+struct VaultNodeSnapshot: Equatable {
+    let role: String
+    let subrole: String?
+    let roleDescription: String?
+    let title: String?
+    /// 仅对 AXStaticText 采样，严禁记录密码框或账号框明文。
+    let staticTextValue: String?
+    let descriptionText: String?
+    let placeholderText: String?
+    let helpText: String?
+    let enabled: Bool?
+    let valueSettable: Bool
+    /// 仅记录是否非空（如账号组合框是否已预填），不保留明文值。
+    let hasNonEmptyValue: Bool
+    let parentRole: String?
+    let index: Int
+
+    init(
+        role: String,
+        subrole: String? = nil,
+        roleDescription: String? = nil,
+        title: String? = nil,
+        staticTextValue: String? = nil,
+        descriptionText: String? = nil,
+        placeholderText: String? = nil,
+        helpText: String? = nil,
+        enabled: Bool? = nil,
+        valueSettable: Bool = false,
+        hasNonEmptyValue: Bool = false,
+        parentRole: String? = nil,
+        index: Int
+    ) {
+        self.role = role
+        self.subrole = subrole
+        self.roleDescription = roleDescription
+        self.title = title
+        self.staticTextValue = staticTextValue
+        self.descriptionText = descriptionText
+        self.placeholderText = placeholderText
+        self.helpText = helpText
+        self.enabled = enabled
+        self.valueSettable = valueSettable
+        self.hasNonEmptyValue = hasNonEmptyValue
+        self.parentRole = parentRole
+        self.index = index
+    }
+}
+
+struct VaultDialogMatch: Equatable {
+    let mode: VaultDialogMode
+    let fieldIndex: Int
+    let buttonIndex: Int
+    let submitButtonTitle: String
+}
+
+enum VaultDialogMatcher {
+    static let loginButtonTitle = "登录"
+    static let loginPasswordKeyword = "交易密码"
+
+    static let loginRiskKeywords = [
+        "验证码", "图形验证", "图片验证", "动态码", "短信", "手机验证",
+        "二次验证", "安全验证", "人机验证", "滑块", "拼图", "人脸",
+        "扫码", "二维码", "获取验证码", "发送验证码", "重新发送",
+        "captcha", "otp", "sms", "2fa", "totp", "mfa", "verify code", "verification code"
+    ]
+
+    static let loginBlockingTextKeywords = [
+        "您已离线", "退出重新登录", "已锁定", "被锁定", "账户冻结", "账号冻结", "限制登录", "禁止登录"
+    ]
+
+    static let blockingWindowTitleKeywords = [
+        "离线", "重新登录", "提示", "警告", "错误", "异常"
+    ]
+
+    /// 严格筛选唯一候选弹窗：若存在双弹窗（如离线提示 Form + 登录框）或额外非标准窗口，立即拦截。
+    static func selectDialogWindow(from windows: [VaultWindowSummary], rule: WindowRule, preset: Bool) throws -> Int {
+        let dialogs = windows.filter { $0.subrole == rule.subrole }
+        let nonStandardOthers = windows.filter { $0.subrole != "AXStandardWindow" && $0.subrole != rule.subrole }
+
+        if dialogs.count > 1 {
+            throw Failure("检测到多个弹窗（含可能的离线提示框），已拦截")
+        }
+        if dialogs.count == 1 && !nonStandardOthers.isEmpty {
+            throw Failure("检测到额外非标准弹窗（含可能的离线提示框），已拦截")
+        }
+        guard let dialog = dialogs.first else {
+            if !nonStandardOthers.isEmpty {
+                throw Failure("检测到非预期提示窗口，未匹配解锁或登录框")
+            }
+            throw Failure("未匹配唯一解锁对话框")
+        }
+        if preset {
+            for other in windows where other.index != dialog.index {
+                let title = other.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if title.caseInsensitiveCompare("Form") == .orderedSame
+                    || blockingWindowTitleKeywords.contains(where: title.localizedCaseInsensitiveContains) {
+                    throw Failure("检测到离线或异常提示弹窗，已拦截")
+                }
+            }
+        }
+        return dialog.index
+    }
+
+    static func match(nodes: [VaultNodeSnapshot], rule: WindowRule, preset: Bool) throws -> VaultDialogMatch {
+        for node in nodes where node.index > 0 {
+            if node.role == "AXSheet"
+                || node.role == "AXAlert"
+                || node.subrole == "AXDialog"
+                || node.subrole == "AXSystemDialog"
+                || node.subrole == "AXAlert"
+                || node.subrole == "AXApplicationAlert" {
+                throw Failure("检测到嵌套弹窗或警告框，已拦截")
+            }
+        }
+
+        func isSecureField(_ node: VaultNodeSnapshot) -> Bool {
+            node.role == "AXTextField" && (
+                node.subrole == rule.secureField
+                || (preset && node.roleDescription == "secure text field")
+            )
+        }
+
+        let staticLabels = nodes.filter { $0.role == "AXStaticText" }.compactMap(\.staticTextValue)
+        let allTextFields = nodes.filter { $0.role == "AXTextField" }
+        let secureFields = allTextFields.filter(isSecureField)
+        let unlockButtons = nodes.filter { $0.role == "AXButton" && $0.title == rule.button }
+        let loginButtons = preset ? nodes.filter { $0.role == "AXButton" && $0.title == loginButtonTitle } : []
+
+        if !unlockButtons.isEmpty && !loginButtons.isEmpty {
+            throw Failure("弹窗同时存在解锁与登录按钮，已拦截")
+        }
+        if unlockButtons.count > 1 || loginButtons.count > 1 {
+            throw Failure("解锁或登录按钮不唯一")
+        }
+
+        // 路径 1：原有交易锁解锁框（兼容全部预置与自定义条目）
+        if let unlockButton = unlockButtons.first, rule.labels.allSatisfy(staticLabels.contains) {
+            try ensure(
+                allTextFields.count == 1
+                    && secureFields.count == 1
+                    && secureFields[0].valueSettable
+                    && unlockButton.enabled == true,
+                "解锁控件不符"
+            )
+            return VaultDialogMatch(
+                mode: .unlock,
+                fieldIndex: secureFields[0].index,
+                buttonIndex: unlockButton.index,
+                submitButtonTitle: rule.button
+            )
+        }
+
+        // 路径 2：东方财富离线登录弹窗（仅限预置 eastmoney）
+        if preset, let loginButton = loginButtons.first {
+            for node in nodes {
+                let candidateTexts = [
+                    node.title,
+                    node.staticTextValue,
+                    node.descriptionText,
+                    node.placeholderText,
+                    node.helpText
+                ].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                for text in candidateTexts {
+                    if loginRiskKeywords.contains(where: text.localizedCaseInsensitiveContains) {
+                        throw Failure("登录框包含验证码或风控验证控件，已拦截")
+                    }
+                }
+                if node.role == "AXStaticText" || node.role == "AXWindow" {
+                    for text in candidateTexts {
+                        if loginBlockingTextKeywords.contains(where: text.localizedCaseInsensitiveContains) {
+                            throw Failure("登录框存在离线或异常拦截提示，已拦截")
+                        }
+                    }
+                }
+            }
+
+            try ensure(secureFields.count == 1, "登录密码框不唯一或不可用")
+            let pwdField = secureFields[0]
+            try ensure(pwdField.valueSettable, "登录密码框不可写")
+
+            let fieldLabels = [
+                pwdField.title,
+                pwdField.descriptionText,
+                pwdField.placeholderText,
+                pwdField.helpText
+            ].compactMap { $0 }
+            let hasPasswordLabel = fieldLabels.contains(where: { $0.contains(loginPasswordKeyword) })
+                || staticLabels.contains(where: { $0.contains(loginPasswordKeyword) })
+            try ensure(hasPasswordLabel, "未匹配交易密码输入框")
+
+            let nonSecureTextFields = allTextFields.filter { !isSecureField($0) }
+            try ensure(
+                nonSecureTextFields.count <= 1 && nonSecureTextFields.allSatisfy { $0.parentRole == "AXComboBox" },
+                "登录框包含额外输入框，已拦截"
+            )
+
+            let comboBoxes = nodes.filter { $0.role == "AXComboBox" }
+            try ensure(comboBoxes.count == 1, "登录账号控件不符")
+            let accountFilled = comboBoxes[0].hasNonEmptyValue || nonSecureTextFields.contains(where: \.hasNonEmptyValue)
+            try ensure(accountFilled, "登录账号未预填，已拦截")
+
+            try ensure(loginButton.enabled == true, "登录按钮不可用")
+
+            return VaultDialogMatch(
+                mode: .login,
+                fieldIndex: pwdField.index,
+                buttonIndex: loginButton.index,
+                submitButtonTitle: loginButtonTitle
+            )
+        }
+
+        throw Failure("解锁控件不符")
+    }
+}
+
+/// 提交解锁后的纯轮询判据状态机：支持「原窗口关闭」，并按需支持「原窗口原位切页（仅解锁模式）」。
 struct VaultUnlockPollTracker {
     let preset: Bool
+    let allowInPlace: Bool
     let requiredStablePolls: Int
     private(set) var closedCount = 0
     private(set) var inPlaceClearedCount = 0
 
-    init(preset: Bool, requiredStablePolls: Int = 5) {
+    init(preset: Bool, allowInPlace: Bool = true, requiredStablePolls: Int = 5) {
         self.preset = preset
+        self.allowInPlace = allowInPlace
         self.requiredStablePolls = requiredStablePolls
     }
 
@@ -132,7 +361,7 @@ struct VaultUnlockPollTracker {
             if let probe = originalWindowProbe {
                 try ensure(!probe.hasNestedDialog, "出现额外对话框")
                 try ensure(!probe.page.hasWarning, "出现异常提示")
-                if probe.unlockFeaturesCleared {
+                if allowInPlace && probe.unlockFeaturesCleared {
                     inPlaceClearedCount += 1
                     if inPlaceClearedCount >= requiredStablePolls {
                         return .completed(.inPlace)
@@ -159,9 +388,11 @@ func inspectWindowProbe(
     _ window: AXUIElement,
     rule: WindowRule,
     preset: Bool,
+    submitButtonTitle: String? = nil,
     maxNodes: Int = 2000
 ) -> VaultWindowProbe? {
     let requiredLabels = Set(rule.labels)
+    let expectedButton = submitButtonTitle ?? rule.button
     var stack: [AXUIElement] = [window]
     var visited = 0
     var matchedLabels = Set<String>()
@@ -202,7 +433,7 @@ func inspectWindowProbe(
             (preset && read(node, "AXRoleDescription") as? String == "secure text field")) {
             hasSecureField = true
         }
-        if role == "AXButton", text == rule.button { hasSubmitButton = true }
+        if role == "AXButton", text == expectedButton { hasSubmitButton = true }
         if let value = read(node, "AXChildren") {
             guard let children = value as? [AXUIElement], visited + stack.count + children.count <= maxNodes else { return nil }
             stack.append(contentsOf: children)
@@ -223,6 +454,8 @@ func inspectWindowProbe(
 struct VaultTarget {
     let test: Bool
     let preset: Bool
+    let mode: VaultDialogMode
+    let submitButtonTitle: String
     let rule: WindowRule
     let dialogID: CGWindowID
     let app: NSRunningApplication
@@ -252,32 +485,77 @@ struct VaultTarget {
         ax = AXUIElementCreateApplication(target.processIdentifier)
         AXUIElementSetMessagingTimeout(ax, 2)
         let windows = roots(ax) ?? []
-        let dialogs = windows.filter { has($0,"AXSubrole",rule.subrole) }
-        try ensure(dialogs.count == 1 && windows.allSatisfy { has($0,"AXSubrole","AXStandardWindow") || has($0,"AXSubrole",rule.subrole) }, "未匹配唯一解锁对话框")
-        window = dialogs[0]
+        let windowSummaries = windows.enumerated().map { idx, element in
+            VaultWindowSummary(
+                subrole: attribute(element, "AXSubrole") as? String,
+                title: attribute(element, "AXTitle") as? String,
+                index: idx
+            )
+        }
+        let dialogIndex = try VaultDialogMatcher.selectDialogWindow(from: windowSummaries, rule: rule, preset: preset)
+        window = windows[dialogIndex]
         dialogID = try windowNumber(window)
         if !test {
             try ensure(try windowIDs(target.processIdentifier).contains(dialogID),"窗口配对失败")
         }
         var nodes = [AXUIElement]()
-        func visit(_ node: AXUIElement) throws {
-            try ensure(nodes.count < 80, "对话框结构异常")
+        var snapshots = [VaultNodeSnapshot]()
+        func visit(_ node: AXUIElement, parentRole: String?) throws {
+            try ensure(nodes.count < 120, "对话框结构异常")
+            let index = nodes.count
+            let role = attribute(node, "AXRole") as? String ?? ""
+            let subrole = attribute(node, "AXSubrole") as? String
+            let roleDescription = attribute(node, "AXRoleDescription") as? String
+            // 不从 AXComboBox 保留 title/value 文本，避免账号明文落入内存快照。
+            var title = role == "AXComboBox" ? nil : (attribute(node, "AXTitle") as? String)
+            if title == nil, role != "AXComboBox",
+               let titleEl = attribute(node, "AXTitleUIElement"),
+               CFGetTypeID(titleEl) == AXUIElementGetTypeID() {
+                let titleNode = titleEl as! AXUIElement
+                title = (attribute(titleNode, "AXValue") as? String) ?? (attribute(titleNode, "AXTitle") as? String)
+            }
+            let staticTextValue = role == "AXStaticText" ? (attribute(node, "AXValue") as? String) : nil
+            let descriptionText = role == "AXComboBox" ? nil : (attribute(node, "AXDescription") as? String)
+            let placeholderText = attribute(node, "AXPlaceholderValue") as? String
+            let helpText = attribute(node, "AXHelp") as? String
+            let enabled = attribute(node, "AXEnabled") as? Bool
+            var writable = DarwinBoolean(false)
+            let valueSettable = role == "AXTextField"
+                && AXUIElementIsAttributeSettable(node, "AXValue" as CFString, &writable) == .success
+                && writable.boolValue
+            let hasNonEmptyValue: Bool
+            if role == "AXComboBox" || (role == "AXTextField" && parentRole == "AXComboBox") {
+                let rawValue = (attribute(node, "AXValue") as? String) ?? (role == "AXComboBox" ? (attribute(node, "AXTitle") as? String) : nil)
+                hasNonEmptyValue = !(rawValue?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            } else {
+                hasNonEmptyValue = false
+            }
             nodes.append(node)
-            for child in attribute(node,"AXChildren") as? [AXUIElement] ?? [] { try visit(child) }
+            snapshots.append(VaultNodeSnapshot(
+                role: role,
+                subrole: subrole,
+                roleDescription: roleDescription,
+                title: title,
+                staticTextValue: staticTextValue,
+                descriptionText: descriptionText,
+                placeholderText: placeholderText,
+                helpText: helpText,
+                enabled: enabled,
+                valueSettable: valueSettable,
+                hasNonEmptyValue: hasNonEmptyValue,
+                parentRole: parentRole,
+                index: index
+            ))
+            for child in attribute(node,"AXChildren") as? [AXUIElement] ?? [] {
+                try visit(child, parentRole: role)
+            }
         }
-        try visit(window)
-        let labels = nodes.filter { has($0,"AXRole","AXStaticText") }.compactMap { attribute($0,"AXValue") as? String }
-        let fields = nodes.filter { has($0,"AXRole","AXTextField") }
-        let buttons = nodes.filter { has($0,"AXRole","AXButton") && has($0,"AXTitle",rule.button) }
-        var writable = DarwinBoolean(false)
-        try ensure(rule.labels.allSatisfy(labels.contains) &&
-                   fields.count == 1 &&
-                   (has(fields[0],"AXSubrole",rule.secureField) ||
-                    (preset && has(fields[0],"AXRoleDescription","secure text field"))) &&
-                   AXUIElementIsAttributeSettable(fields[0],"AXValue" as CFString,&writable) == .success && writable.boolValue &&
-                   buttons.count == 1 && attribute(buttons[0],"AXEnabled") as? Bool == true, "解锁控件不符")
-        field = fields[0]
-        button = buttons[0]
+        try visit(window, parentRole: nil)
+        let match = try VaultDialogMatcher.match(nodes: snapshots, rule: rule, preset: preset)
+        mode = match.mode
+        submitButtonTitle = match.submitButtonTitle
+        field = nodes[match.fieldIndex]
+        button = nodes[match.buttonIndex]
         try ensure(safe(), "会话变化")
     }
 
@@ -309,15 +587,16 @@ struct VaultTarget {
         try fill(store)
         guard safe(), AXUIElementPerformAction(button,"AXPress" as CFString) == .success else {
             _ = AXUIElementSetAttributeValue(field,"AXValue" as CFString,"" as CFString)
-            throw Failure("解锁未提交")
+            throw Failure(mode == .login ? "登录未提交" : "解锁未提交")
         }
-        var tracker = VaultUnlockPollTracker(preset: preset)
-        for _ in 0..<40 {
+        var tracker = VaultUnlockPollTracker(preset: preset, allowInPlace: mode == .unlock)
+        let maxPolls = mode == .login ? 60 : 40
+        for _ in 0..<maxPolls {
             usleep(200000)
             guard sessionSafe(), let current = roots(ax) else { throw Failure("结果无法核验") }
             let containsOriginal = current.contains(where: { CFEqual($0, window) })
             let otherAllStandard = current.allSatisfy { CFEqual($0, window) || has($0, "AXSubrole", "AXStandardWindow") }
-            let probe = containsOriginal ? inspectWindowProbe(window, rule: rule, preset: preset) : nil
+            let probe = containsOriginal ? inspectWindowProbe(window, rule: rule, preset: preset, submitButtonTitle: submitButtonTitle) : nil
             // 提交后原输入框和按钮可被销毁。此时校验进程、会话和现存窗口。
             guard sessionSafe(), !containsOriginal || belongs(window) else { throw Failure("会话变化") }
             switch try tracker.record(
@@ -342,6 +621,6 @@ struct VaultTarget {
                 return .inPlace
             }
         }
-        throw Failure("解锁框未关闭")
+        throw Failure(mode == .login ? "登录框未关闭" : "解锁框未关闭")
     }
 }
